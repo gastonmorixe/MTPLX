@@ -36,12 +36,12 @@ This is the measured configuration. It gave 66 tok/s decode on short coding prom
 
 | Flag | Value | Why |
 |---|---|---|
-| `--profile` | `sustained` | Every measurement in this guide ran on `sustained`. Pin it. See the warning below. |
-| `--depth` | `2` | The pack and the CLI both default to 3. Depth 2 was 15% faster in the test. |
+| `--profile` | `sustained` | Every measurement in this guide ran on `sustained`. Pin it. See the note below. |
+| `--depth` | `2` | The pack's maximum is 3 and the command-line default is 3. Depth 2 was 15% faster at temperature 1.0 and 8% faster in the greedy test. |
 | `--temperature`, `--top-p`, `--top-k` | `1.0`, `0.95`, `20` | The Qwen4 thinking sampler from the model card. The pack's metadata states the same values, but the command-line default is 0.6. Set them so there is no doubt. |
 | `--no-stats-footer` | on | Stops the visible speed footer in the answer text. Coding clients need clean text. |
 
-**Warning about the default profile.** If you leave out `--profile`, the server now picks `turbo`, because the pack's `mtplx_runtime.json` says `recommended_profile: "turbo"`. That stamp was written after the tests. No `turbo` run of this pack was found in the logs, so its speed and stability on M1 are unknown. Use `sustained` until `turbo` is measured.
+**Note on the defaults.** The published `mtplx_runtime.json` of the pack now sets `recommended_profile: "sustained"` and `mtp_depth_default: 2`. The server reads these two values when you leave out `--profile` and `--depth`. In a test start with the two flags left out, `/health` showed `profile.name: sustained` and `depth: 2`, and one request ran at depth 2. A copy of the pack downloaded before 2026-12-06 has `turbo` and depth 3 in that file. No `turbo` run of this pack exists. So keep the two flags in the command, or download the pack again.
 
 ## Measured speed
 
@@ -191,7 +191,6 @@ Off in the measured runs, by the server log:
 
 - **Greedy output with MTP on is not equal to greedy output with MTP off.** Measured through `mtplx serve` with its default settings (profile `sustained`, temperature 0, thinking off, 4 coding prompts, 256 tokens): depth 2 gave the same text as `--no-mtp` on 1 of 4 prompts, and depth 3 on 1 of 4. The other three answers are valid code but take a different path after the first changed token. Cause, as far as it is measured: a forward over one token and a forward over several tokens do not give bit-equal results at float16. In the plain model the first difference is in layer 0, in the dense float16 hyper-connection matmuls, at about one rounding step. It grows to as much as 0.85 at the logits. This is also true with all MTPLX kernel switches off: the sweep tool gave 7 of 12 equal runs with the switches on and 7 of 12 with them off. With the serve kernels the one-token path differs more. In one examined case (depth 1, kernel switches off), a replay of the exact forward calls of the speculative loop gave bit-equal state and logits, so the loop added no error there. The serve path and depths 2 and 3 are not examined in this way. Against a float32 reference, the pack has a mean KL of about 0.002 with and without the load-time fusions. If you need output that is equal to plain decode, use `--no-mtp`. Plain decode gave the same output in repeated sweep runs. In one test its output changed with the requests that ran before it in the same process. That is not explained yet.
 - **FP16 and BF16 packs do not give the same logits.** The upstream quality gate failed on one of its two rules: argmax agreement 93.75% (rule 90%), top-20 overlap 86.56% (rule 90%). The stored weights are equal. The cause is not known.
-- **The default profile is not the measured one.** See the warning above.
 
 ## Not measured yet
 
