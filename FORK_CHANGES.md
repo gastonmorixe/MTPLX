@@ -8,7 +8,7 @@ As required by Apache 2.0 section 4(b), this file states that the files below
 were modified in this fork, starting from upstream commit `b16e30ee`
 (MTPLX 2.13.3).
 
-Fork: https://github.com/gastonmorixe/MTPLX, branch `feat/qwen4-moe`.
+Fork: https://github.com/gastonmorixe/MTPLX, branch `feat/qwen4-moe` (the current version). Upstream pull request: https://github.com/youssofal/MTPLX/pull/744, branch `qwen4-moe-upstream`, with the same code without the fork's version number and start banner.
 
 Problems with this fork or this pack: please do not report them to upstream MTPLX, which does not support it. The Community tab of the model page (https://huggingface.co/gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16/discussions) is open for them. No support is promised.
 
