@@ -16,7 +16,7 @@ Status on 2026-12-06: the numbers below come from one Mac (M1 Ultra, 64 GB). Set
   uv sync
   ```
 
-- **Pack.** `gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16` on Hugging Face, 37.44 GB (34.87 GiB), 29 files. A local folder also works as `--model`. All tests in this guide used a local folder. A download by repo id was not tested: add `--download` the first time, which downloads the pack if it is not in the cache.
+- **Pack.** `gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16` on Hugging Face, 37.44 GB (34.87 GiB), 29 files. A local folder also works as `--model`. With `--download`, the server first looks for the pack in `~/.mtplx/models` and in the Hugging Face cache, and downloads it only if no complete copy is there. Tested: the short command below, with the repo id, found the copy in `~/.mtplx/models`, downloaded nothing, and served at profile `sustained`, depth 2, sampler 1.0 / 0.95 / 20. A first download of the full pack was not tested.
 - **Mac.** FP16 is the build for M1 and M2, which have no native bfloat16. On M3 or newer, the BF16 pack `Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed` is the native choice. This fork tested only the FP16 pack, on an M1 Ultra with 64 GB, and did not load that BF16 pack.
 - **Memory.** On the 64 GB Mac the server planned a 48.0 GB engine budget, 22.9 GB of weights, and an 823,296-token context window. The 11.9 GB n-gram table streams from SSD. The catalog offers the pack from 36 GB. That floor is an estimate: only 64 GB was tested.
 
@@ -33,7 +33,7 @@ uv run mtplx serve \
   --no-stats-footer
 ```
 
-This is the measured configuration. It gave 66 tok/s decode on short coding prompts at temperature 1.0, and 78 tok/s greedy.
+This is the measured configuration. It gave 66 tok/s decode on 3 short coding prompts at temperature 1.0, with thinking on. That benchmark turned context copy off (`MTPLX_CONTEXT_COPY=0`) to get clean numbers. Do not set it for normal use: copy is on by default and helps when the answer repeats text from the prompt.
 
 | Flag | Value | Why |
 |---|---|---|
@@ -114,11 +114,10 @@ The mapping was checked against the pack's chat template. No speed was measured 
 
 | Job | Settings | Status |
 |---|---|---|
-| Coding agent, default | The recommended command above | Measured: 66 tok/s at temperature 1.0, 78 tok/s greedy |
-| Greedy decoding | `--temperature 0`. Add `--no-mtp` if the output must equal plain decode | Measured: 78 tok/s with MTP, 43.6 tok/s with `--no-mtp` (thinking off). See Known issues |
+| Coding agent, default | The recommended command above | Measured: 66 tok/s at temperature 1.0 (thinking on, context copy off) |
+| Greedy decoding | `--temperature 0`. Add `--no-mtp` if the output must equal plain decode | Measured with thinking off: 78 tok/s with MTP, 43.6 tok/s with `--no-mtp`. See Known issues |
 | Faster thinking | `--reasoning-effort low` | Mapping checked, speed not measured |
-| No thinking | The preset below | Not measured |
-| Long sessions with mixed text | `--depth 3 --adaptive-policy cost --adaptive-min-depth 2 --adaptive-start-depth 2` | 7% slower on short coding answers, long sessions not measured |
+| No thinking | The preset below | Preset not measured. Thinking off at temperature 0: see the greedy table |
 
 **No thinking, fast chat.** The model card's non-thinking sampler. Read from the code and the template, not measured for speed.
 
@@ -130,7 +129,7 @@ uv run mtplx serve \
   --no-stats-footer
 ```
 
-**Depth chosen each round.** Replace `--depth 2` with:
+**Depth chosen each round (to try on long sessions, not measured there).** Replace `--depth 2` with:
 
 ```sh
 --depth 3 --adaptive-policy cost --adaptive-min-depth 2 --adaptive-start-depth 2
@@ -214,7 +213,7 @@ Off in the measured runs, by the server log:
 
 - Profile `turbo` on this pack.
 - Any Mac other than the M1 Ultra 64 GB, including every M2 and every Mac below 64 GB.
-- Speed with thinking off, and speed on prose.
+- Speed with thinking off at a temperature above 0, and speed on prose.
 - Prompts longer than a few hundred tokens. Decode speed drops as context grows on this model family.
 - More than one request at a time.
 
