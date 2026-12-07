@@ -33,7 +33,16 @@ uv run mtplx serve \
   --no-stats-footer
 ```
 
-Measured with these settings: 78 tok/s greedy (temperature 0, thinking off, 4 coding prompts). At temperature 1.0 the only measurement is 66 tok/s on 3 coding prompts with thinking on and context copy off (`MTPLX_CONTEXT_COPY=0`), on an earlier build. That benchmark turned copy off to get clean numbers. Do not set it for normal use: copy is on by default and helps when the answer repeats text from the prompt.
+Measured with this command on an M1 Ultra (64 GB), 3 short coding prompts, 256 tokens, 3 rounds (9 requests per row):
+
+| Request | Decode tok/s | Range |
+|---|---:|---|
+| Temperature 1.0, thinking on (nearly all 256 tokens were reasoning text) | median 65.7 | 61.3 to 71.4 |
+| Temperature 1.0, thinking off | median 71.8 | 62.6 to 75.9 |
+
+Greedy (temperature 0, thinking off) on 4 other coding prompts, same profile and depth: mean 78.5 tok/s, range 71.3 to 82.0. See [Measured speed](#measured-speed).
+
+Context copy is on by default. Leave it on. With copy off (`MTPLX_CONTEXT_COPY=0`), the thinking-on row gave a median of 65.0, in the same range.
 
 | Flag | Value | Why |
 |---|---|---|
@@ -78,13 +87,13 @@ The sweep tool is slower than the server because it runs one more forward pass a
 
 Both harnesses agree that depth 2 is faster than depth 3 on short coding answers. Three and four prompts are small samples.
 
-**Through `mtplx serve`, greedy** (temperature 0, thinking off, default settings with context copy on, 4 coding prompts of 256 tokens, same prompts for each mode):
+**Through `mtplx serve`, greedy** (temperature 0, thinking off, default settings with context copy on, 4 coding prompts of 256 tokens, same prompts for each mode, on the tagged code in a fresh clone):
 
 | Mode | Decode tok/s | Per prompt | Against plain decode |
 |---|---:|---|---:|
-| `--no-mtp` | 43.6 | 43.6, 43.5, 43.6, 43.5 | 1.00x |
-| `--depth 2` | 78.4 | 79.8, 80.3, 82.1, 71.3 | 1.80x |
-| `--depth 3` | 72.8 | 76.1, 75.3, 74.8, 64.8 | 1.67x |
+| `--no-mtp` | 43.1 | 43.1, 43.1, 43.3, 43.0 | 1.00x |
+| `--depth 2` | 78.5 | 80.1, 80.4, 82.0, 71.3 | 1.82x |
+| `--depth 3` | 72.7 | 76.5, 75.1, 74.7, 64.6 | 1.69x |
 
 This is the only table with plain decode and MTP on the same prompts through the server. Greedy drafts are accepted more frequently than sampled drafts, so do not expect this ratio at temperature 1.0. Prompts 1 and 3 had 3 and 4 context-copy rounds. Prompts 2 and 4 had none.
 
@@ -114,10 +123,10 @@ The mapping was checked against the pack's chat template. No speed was measured 
 
 | Job | Settings | Status |
 |---|---|---|
-| Coding agent, default | The recommended command above | At temperature 1.0: 66 tok/s with thinking on and context copy off, earlier build |
-| Greedy decoding | `--temperature 0`. Add `--no-mtp` if the output must equal plain decode | Measured with thinking off: 78 tok/s with MTP, 43.6 tok/s with `--no-mtp`. See Known issues |
+| Coding agent, default | The recommended command above | Measured: median 65.7 tok/s with thinking on, 71.8 with thinking off (temperature 1.0) |
+| Greedy decoding | `--temperature 0`. Add `--no-mtp` if the output must equal plain decode | Measured with thinking off: 78.5 tok/s with MTP, 43.1 tok/s with `--no-mtp`. See Known issues |
 | Faster thinking | `--reasoning-effort low` | Mapping checked, speed not measured |
-| No thinking | The preset below | Preset not measured. Thinking off at temperature 0: see the greedy table |
+| No thinking | The preset below | Preset not measured. Thinking off with the default sampler: median 71.8 tok/s (see above) |
 
 **No thinking, fast chat.** The model card's non-thinking sampler. Read from the code and the template, not measured for speed.
 
@@ -221,7 +230,7 @@ Off in the measured runs, by the server log:
 
 - Profile `turbo` on this pack.
 - Any Mac other than the M1 Ultra 64 GB, including every M2 and every Mac below 64 GB.
-- Speed with thinking off at a temperature above 0, and speed on prose.
+- Speed on prose.
 - Prompts longer than a few hundred tokens. Decode speed drops as context grows on this model family.
 - More than one request at a time.
 
