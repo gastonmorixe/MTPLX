@@ -9571,6 +9571,8 @@ def _print_serve_start_banner(args: Any) -> None:
         mode_label=mode_label,
         extra_lines=extra_lines,
     )
+    _print_serve_start_line("Powered by MTPLX · https://github.com/youssofal/mtplx")
+    _print_serve_start_line()
 
 
 def _print_serve_handoff(args: Any, runtime_model: str, profile_name: str) -> None:
