@@ -17,7 +17,7 @@ Status on 2026-12-06: the numbers below come from one Mac (M1 Ultra, 64 GB). Set
   ```
 
 - **Pack.** `gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16` on Hugging Face, 37.44 GB (34.87 GiB), 29 files. A local folder also works as `--model`. With the pack already in `~/.mtplx/models`, the short command below with the repo id and `--download` started from the local copy, downloaded nothing, and served at profile `sustained`, depth 2, sampler 1.0 / 0.95 / 20. A first download from Hugging Face by this command was not tested.
-- **Mac.** FP16 is the build for M1 and M2, which have no native bfloat16. On M3 or newer, the BF16 pack `Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed` is the native choice. This fork tested only the FP16 pack, on an M1 Ultra with 64 GB, and did not load that BF16 pack.
+- **Mac.** FP16 is the build that upstream MTPLX makes for M1 and M2. This fork tested it only on an M1 Ultra with 64 GB. On M3 or newer this FP16 pack also runs, not tested by us there. Upstream publishes a BF16 pack (`Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed`) for its coming MTPLX v3. This fork was not tested with it.
 - **Memory.** On the 64 GB Mac the server planned a 48.0 GB engine budget, 22.9 GB of weights, and an 823,296-token context window. The 11.9 GB n-gram table streams from SSD. The catalog offers the pack from 36 GB. That floor is an estimate: only 64 GB was tested.
 
 ## Recommended command
@@ -33,7 +33,7 @@ uv run mtplx serve \
   --no-stats-footer
 ```
 
-This is the measured configuration. It gave 66 tok/s decode on 3 short coding prompts at temperature 1.0, with thinking on. That benchmark turned context copy off (`MTPLX_CONTEXT_COPY=0`) to get clean numbers. Do not set it for normal use: copy is on by default and helps when the answer repeats text from the prompt.
+Measured with these settings: 78 tok/s greedy (temperature 0, thinking off, 4 coding prompts). At temperature 1.0 the only measurement is 66 tok/s on 3 coding prompts with thinking on and context copy off (`MTPLX_CONTEXT_COPY=0`), on an earlier build. That benchmark turned copy off to get clean numbers. Do not set it for normal use: copy is on by default and helps when the answer repeats text from the prompt.
 
 | Flag | Value | Why |
 |---|---|---|
@@ -43,13 +43,13 @@ This is the measured configuration. It gave 66 tok/s decode on 3 short coding pr
 | `--temperature`, `--top-p`, `--top-k` | `1.0`, `0.95`, `20` | The Qwen4 thinking sampler from the model card. The pack's metadata has the same values. |
 | `--no-stats-footer` | on | Stops the visible speed footer in the answer text. Coding clients need clean text. |
 
-**Shorter command.** The published `mtplx_runtime.json` of the pack sets `recommended_profile: "sustained"`, `mtp_depth_default: 2` and the sampler above. With a copy of the pack downloaded on or after 2026-12-06, this command gives the same settings:
+**Shorter command.** The published `mtplx_runtime.json` of the pack sets `recommended_profile: "sustained"`, `mtp_depth_default: 2` and the sampler above. So this command gives the same settings:
 
 ```sh
 uv run mtplx serve --model gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16 --download --no-stats-footer
 ```
 
-In a test start with no profile, depth or sampler flags, `/health` showed `profile.name: sustained`, `depth: 2` and sampler 1.0 / 0.95 / 20, and one request ran at depth 2. A copy downloaded before 2026-12-06 has `turbo` and depth 3 in that file. For that copy, use the full command above, or download the pack again.
+In a test start with no profile, depth or sampler flags, `/health` showed `profile.name: sustained`, `depth: 2` and sampler 1.0 / 0.95 / 20, and one request ran at depth 2.
 
 ## Measured speed
 
@@ -114,7 +114,7 @@ The mapping was checked against the pack's chat template. No speed was measured 
 
 | Job | Settings | Status |
 |---|---|---|
-| Coding agent, default | The recommended command above | Measured: 66 tok/s at temperature 1.0 (thinking on, context copy off) |
+| Coding agent, default | The recommended command above | At temperature 1.0: 66 tok/s with thinking on and context copy off, earlier build |
 | Greedy decoding | `--temperature 0`. Add `--no-mtp` if the output must equal plain decode | Measured with thinking off: 78 tok/s with MTP, 43.6 tok/s with `--no-mtp`. See Known issues |
 | Faster thinking | `--reasoning-effort low` | Mapping checked, speed not measured |
 | No thinking | The preset below | Preset not measured. Thinking off at temperature 0: see the greedy table |
