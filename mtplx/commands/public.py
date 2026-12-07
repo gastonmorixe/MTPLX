@@ -11774,6 +11774,7 @@ def _print_serve_start_banner(args: Any) -> None:
         _print_serve_start_line(
             "switch models: mtplx start --fresh  (or mtplx start --model <repo-or-id>)"
         )
+        _print_serve_start_line("Powered by MTPLX · https://github.com/youssofal/mtplx")
         return
 
     render_banner()
@@ -11790,6 +11791,8 @@ def _print_serve_start_banner(args: Any) -> None:
     _print_serve_start_line(
         "switch models: mtplx start --fresh  (or mtplx start --model <repo-or-id>)"
     )
+    _print_serve_start_line("Powered by MTPLX · https://github.com/youssofal/mtplx")
+    _print_serve_start_line()
 
 
 def _print_serve_handoff(args: Any, runtime_model: str, profile_name: str) -> None:
