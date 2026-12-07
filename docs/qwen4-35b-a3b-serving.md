@@ -37,10 +37,12 @@ Measured with this command on an M1 Ultra (64 GB), 3 short coding prompts, 256 t
 
 | Request | Decode tok/s | Range |
 |---|---:|---|
-| Temperature 1.0, thinking on (nearly all 256 tokens were reasoning text) | median 65.7 | 61.3 to 71.4 |
+| Temperature 1.0, thinking on | median 65.7 | 61.3 to 71.4 |
 | Temperature 1.0, thinking off | median 71.8 | 62.6 to 75.9 |
 
 Greedy (temperature 0, thinking off) on 4 other coding prompts, same profile and depth: mean 78.5 tok/s, range 71.3 to 82.0. See [Measured speed](#measured-speed).
+
+With thinking on, all 9 requests spent 254 to 256 of their 256 tokens on reasoning, so that row is reasoning-text speed and no answer text arrived. Give the client a much larger token limit, or turn thinking off. An answer after the reasoning was not tested yet. The thinking-off row produced answer text from the first token. There is no `--no-mtp` row at temperature 1.0, so this guide gives no speedup ratio at that temperature.
 
 Context copy is on by default. Leave it on. With copy off (`MTPLX_CONTEXT_COPY=0`), the thinking-on row gave a median of 65.0, in the same range.
 
@@ -123,10 +125,10 @@ The mapping was checked against the pack's chat template. No speed was measured 
 
 | Job | Settings | Status |
 |---|---|---|
-| Coding agent, default | The recommended command above | Measured: median 65.7 tok/s with thinking on, 71.8 with thinking off (temperature 1.0) |
+| Coding agent, default | The recommended command above, with a large client token limit | Measured: median 65.7 tok/s of reasoning text with thinking on. Answer after reasoning not tested yet |
 | Greedy decoding | `--temperature 0`. Add `--no-mtp` if the output must equal plain decode | Measured with thinking off: 78.5 tok/s with MTP, 43.1 tok/s with `--no-mtp`. See Known issues |
 | Faster thinking | `--reasoning-effort low` | Mapping checked, speed not measured |
-| No thinking | The preset below | Preset not measured. Thinking off with the default sampler: median 71.8 tok/s (see above) |
+| No thinking | `--reasoning off`, or the preset below | Thinking off with the default sampler: median 71.8 tok/s, answer from the first token. The preset's own sampler is not measured |
 
 **No thinking, fast chat.** The model card's non-thinking sampler. Read from the code and the template, not measured for speed.
 
