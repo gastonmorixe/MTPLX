@@ -16,8 +16,8 @@ Status on 2026-12-06: the numbers below come from one Mac (M1 Ultra, 64 GB). Set
   uv sync
   ```
 
-- **Pack.** `gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16` on Hugging Face, 37.44 GB (34.87 GiB), 29 files. A local folder also works as `--model`. With the pack already in `~/.mtplx/models`, the short command below with the repo id and `--download` started from the local copy, downloaded nothing, and served at profile `sustained`, depth 2, sampler 1.0 / 0.95 / 20. A first download from Hugging Face by this command was not tested.
-- **Mac.** FP16 is the build that upstream MTPLX makes for M1 and M2. This fork tested it only on an M1 Ultra with 64 GB. On M3 or newer this FP16 pack also runs, not tested by us there. Upstream publishes a BF16 pack (`Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed`) for its coming MTPLX v3. This fork was not tested with it.
+- **Pack.** `gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16` on Hugging Face, 37.44 GB (34.87 GiB), 28 files. A local folder also works as `--model`. With the pack already in `~/.mtplx/models`, the short command below with the repo id and `--download` started from the local copy, downloaded nothing, and served at profile `sustained`, depth 2, sampler 1.0 / 0.95 / 20. A first download from Hugging Face by this command was not tested.
+- **Mac.** FP16 is the build that upstream MTPLX makes for M1 and M2. This fork tested it only on an M1 Ultra with 64 GB. On M3 or newer this FP16 pack is expected to load, but we did not test it there. Upstream publishes a BF16 pack (`Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed`) for its coming MTPLX v3. This fork was not tested with it.
 - **Memory.** On the 64 GB Mac the server planned a 48.0 GB engine budget, 22.9 GB of weights, and an 823,296-token context window. The 11.9 GB n-gram table streams from SSD. The catalog offers the pack from 36 GB. That floor is an estimate: only 64 GB was tested.
 
 ## Recommended command
@@ -203,6 +203,14 @@ Off in the measured runs, by the server log:
 | `MTPLX_CONTEXT_COPY=0` | on | Turn prompt copy off. For clean benchmarks only. |
 | `MTPLX_QWEN4_MTP_INDEX_SHARE=1` | off | Reuse the sparse-attention selection across draft steps on prompts above about 2,050 tokens. It has unit tests (`tests/test_qwen4_mtp_index_share.py`). No live speed test yet. |
 | `MTPLX_RAMP_ENABLED=1` | off | Longer copy blocks for edit-heavy agent work. Upstream measured it on Qwen 3.8 27B, not on this pack. |
+
+## Native extensions
+
+- A fresh clone builds `mtplx/_engine` only (root `setup.py`). It does not build `native_extensions/qsa_kernels` or `native_extensions/verify_mlp`.
+- Upstream's release script builds `qsa_kernels` as a separate wheel. It does not build `verify_mlp` (`scripts/release_macos_v1.sh`).
+- In the measured serve runs, this pack did not use them. The native MLP lane reported no calls (variant `stock`). The QSA prefill-direct lane is for the Flash-Next geometry: `mtplx/kernels/qsa_prefill_direct.py` sets 24 query heads over 2 KV heads (`_GQA = 12`). This pack has 16 query heads over 2 KV heads (8). This conclusion comes from the geometry, not from a health field.
+- Without them, MTPLX falls back to other code paths with no error.
+- To build them for Flash-Next packs, see [native_extensions/qsa_kernels/README.md](../native_extensions/qsa_kernels/README.md).
 
 ## Known issues
 
