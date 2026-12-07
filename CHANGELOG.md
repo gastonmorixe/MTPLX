@@ -4,6 +4,14 @@ All notable user-facing changes to MTPLX. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [2.13.3.1] - 2026-12-07 (fork: gastonmorixe/MTPLX)
+
+- Adds Qwen4-35B-A3B (`qwen4_moe`) support. It loads on the existing `qwen4_exp` (Qwen 3.8 Flash Next) model family.
+- Adds the Qwen4-35B-A3B Optimized Speed FP16 pack (`gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16`) for M1 and M2 Macs.
+- Adds a serving guide: [docs/qwen4-35b-a3b-serving.md](docs/qwen4-35b-a3b-serving.md).
+- The `mtplx serve` start banner shows "Powered by MTPLX".
+- The README starts with a fork notice. Upstream MTPLX does not support this fork.
+
 ## [2.13.3] - 2026-11-24
 
 120 Hz streaming, 30 Hz Performance mode, faster Inkling 2 Mini code rewrites, M1/M2 long-prompt stability (#422), M5 Ultra Flash-Next speedup (#682), stepped Smart cooling, smaller-Mac memory headroom, app/settings fixes, Qwen 3.5 embeddings (#712), and local cache reuse. The full notes: [docs/releases/v2.13.3.md](docs/releases/v2.13.3.md).

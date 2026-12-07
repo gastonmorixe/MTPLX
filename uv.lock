@@ -725,7 +725,7 @@ wheels = [
 
 [[package]]
 name = "mtplx"
-version = "2.13.3"
+version = "2.13.3.1"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
