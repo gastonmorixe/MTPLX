@@ -42,7 +42,7 @@ Measured with this command on an M1 Ultra (64 GB), 3 short coding prompts, 256 t
 
 Greedy (temperature 0, thinking off) on 4 other coding prompts, same profile and depth: mean 78.5 tok/s, range 71.3 to 82.0. See [Measured speed](#measured-speed).
 
-With thinking on, all 9 requests spent 254 to 256 of their 256 tokens on reasoning, so that row is reasoning-text speed and no answer text arrived. Give the client a much larger token limit, or turn thinking off. An answer after the reasoning was not tested yet. The thinking-off row produced answer text from the first token. There is no `--no-mtp` row at temperature 1.0, so this guide gives no speedup ratio at that temperature.
+With thinking on, all 9 requests spent 254 to 256 of their 256 tokens on reasoning, so that row is reasoning-text speed and no answer text arrived. With thinking on and a 4,096-token limit, one request (one prompt, one run) used 679 tokens for reasoning (about 67 tok/s), then gave a complete 641-token answer (about 72 tok/s) and stopped by itself at 1,320 tokens. The first streamed token came 0.33 s after the request (41-token prompt), and the first answer text after about 10 s. So use a client limit of 2,000 tokens or more for short coding tasks, or turn thinking off. The thinking-off row produced answer text from the first token. There is no `--no-mtp` row at temperature 1.0, so this guide gives no speedup ratio at that temperature.
 
 Context copy is on by default. Leave it on. With copy off (`MTPLX_CONTEXT_COPY=0`), the thinking-on row gave a median of 65.0, in the same range.
 
@@ -50,7 +50,7 @@ Context copy is on by default. Leave it on. With copy off (`MTPLX_CONTEXT_COPY=0
 |---|---|---|
 | `--download` | on | Downloads the pack the first time if it is not in the cache. Not needed for a local folder. |
 | `--profile` | `sustained` | Every measurement in this guide ran on `sustained`. No `turbo` run of this pack exists. |
-| `--depth` | `2` | The pack's maximum is 3. Depth 2 was 15% faster than depth 3 at temperature 1.0 and 8% faster in the greedy test. |
+| `--depth` | `2` | The pack's maximum is 3. At temperature 1.0 with thinking on, depth 2 was about 13% faster in the median on the tagged code: 65.7 tok/s (61.3 to 71.4) against 58.0 (50.3 to 68.3), same 3 prompts. Depth 2 was faster in each of the 9 requests paired by prompt and round (two server processes, sampled output). In the greedy test depth 2 was 8% faster. |
 | `--temperature`, `--top-p`, `--top-k` | `1.0`, `0.95`, `20` | The Qwen4 thinking sampler from the model card. The pack's metadata has the same values. |
 | `--no-stats-footer` | on | Stops the visible speed footer in the answer text. Coding clients need clean text. |
 
@@ -64,7 +64,7 @@ In a test start with no profile, depth or sampler flags, `/health` showed `profi
 
 ## Measured speed
 
-M1 Ultra 64 GB, profile `sustained`, temperature 1.0, top-p 0.95, top-k 20, context copy off (`MTPLX_CONTEXT_COPY=0`). The raw logs are kept by the maintainer.
+M1 Ultra 64 GB, profile `sustained`, temperature 1.0, top-p 0.95, top-k 20, context copy off (`MTPLX_CONTEXT_COPY=0`). The raw logs are kept by the maintainer. The first table below is from 2026-12-04, on a build before the tag. It is the only measurement of the adaptive policy, and the only one with context copy off. Its depth-2 number (66.05) is inside the range of the same row measured on the tagged code (61.3 to 71.4).
 
 **Through `mtplx serve`**, 3 coding prompts of 256 tokens each:
 
@@ -115,7 +115,7 @@ The model thinks by default. The pack's chat template knows three effort levels:
 | `high` | `high` |
 | `xhigh` | `xhigh` |
 
-`medium` is not a level of this model, so the server sends `high`. `low` is the fastest thinking setting. To turn thinking off, use `--reasoning off` and do not set an effort.
+`medium` is not a level of this model, so the server sends `high`. `low` is the fastest thinking setting. To turn thinking off, use `--reasoning off` and do not set an effort. Measured: with `--reasoning off` the server returned no reasoning tokens and an answer from the first token, at 72.7 tok/s on one request (the request-field row: median 71.8).
 
 The mapping was checked against the pack's chat template. No speed was measured for any effort level.
 
@@ -125,7 +125,7 @@ The mapping was checked against the pack's chat template. No speed was measured 
 
 | Job | Settings | Status |
 |---|---|---|
-| Coding agent, default | The recommended command above, with a large client token limit | Measured: median 65.7 tok/s of reasoning text with thinking on. Answer after reasoning not tested yet |
+| Coding agent, default | The recommended command above, with a client token limit of 2,000 or more | Measured: about 67 tok/s while reasoning, about 72 tok/s for the answer. One prompt reasoned for 679 tokens first (about 10 s) |
 | Greedy decoding | `--temperature 0`. Add `--no-mtp` if the output must equal plain decode | Measured with thinking off: 78.5 tok/s with MTP, 43.1 tok/s with `--no-mtp`. See Known issues |
 | Faster thinking | `--reasoning-effort low` | Mapping checked, speed not measured |
 | No thinking | `--reasoning off`, or the preset below | Thinking off with the default sampler: median 71.8 tok/s, answer from the first token. The preset's own sampler is not measured |
