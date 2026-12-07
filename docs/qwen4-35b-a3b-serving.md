@@ -8,16 +8,16 @@ Status on 2026-12-06: the numbers below come from one Mac (M1 Ultra, 64 GB). Set
 
 ## Before you start
 
-- **Code.** Use this fork on branch `feat/qwen4-moe`. Upstream MTPLX 2.13.3 does not load `qwen4_moe`.
+- **Code.** Use this fork at tag `qwen4-moe-preview-2` (the tested code) or on branch `feat/qwen4-moe` (the same code with the newest docs). Upstream MTPLX 2.13.3 does not load `qwen4_moe`.
 
   ```sh
-  git clone -b feat/qwen4-moe https://github.com/gastonmorixe/MTPLX.git
+  git clone -b qwen4-moe-preview-2 https://github.com/gastonmorixe/MTPLX.git
   cd MTPLX
   uv sync
   ```
 
 - **Pack.** `gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16` on Hugging Face, 37.44 GB (34.87 GiB), 29 files. A local folder also works as `--model`. All tests in this guide used a local folder. A download by repo id was not tested: add `--download` the first time, which downloads the pack if it is not in the cache.
-- **Mac.** FP16 is the build for M1 and M2, which have no native bfloat16. On M3 or newer, use the BF16 parent pack `Qwen4-35B-A3B-MTPLX-Optimized-Speed`.
+- **Mac.** FP16 is the build for M1 and M2, which have no native bfloat16. On M3 or newer, the BF16 pack `Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed` is the native choice. This fork tested only the FP16 pack, on an M1 Ultra with 64 GB, and did not load that BF16 pack.
 - **Memory.** On the 64 GB Mac the server planned a 48.0 GB engine budget, 22.9 GB of weights, and an 823,296-token context window. The 11.9 GB n-gram table streams from SSD. The catalog offers the pack from 36 GB. That floor is an estimate: only 64 GB was tested.
 
 ## Recommended command
@@ -25,6 +25,7 @@ Status on 2026-12-06: the numbers below come from one Mac (M1 Ultra, 64 GB). Set
 ```sh
 uv run mtplx serve \
   --model gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16 \
+  --download \
   --profile sustained \
   --depth 2 \
   --temperature 1.0 --top-p 0.95 --top-k 20 \
@@ -32,16 +33,23 @@ uv run mtplx serve \
   --no-stats-footer
 ```
 
-This is the measured configuration. It gave 66 tok/s decode on short coding prompts.
+This is the measured configuration. It gave 66 tok/s decode on short coding prompts at temperature 1.0, and 78 tok/s greedy.
 
 | Flag | Value | Why |
 |---|---|---|
-| `--profile` | `sustained` | Every measurement in this guide ran on `sustained`. Pin it. See the note below. |
-| `--depth` | `2` | The pack's maximum is 3 and the command-line default is 3. Depth 2 was 15% faster at temperature 1.0 and 8% faster in the greedy test. |
-| `--temperature`, `--top-p`, `--top-k` | `1.0`, `0.95`, `20` | The Qwen4 thinking sampler from the model card. The pack's metadata states the same values, but the command-line default is 0.6. Set them so there is no doubt. |
+| `--download` | on | Downloads the pack the first time if it is not in the cache. Not needed for a local folder. |
+| `--profile` | `sustained` | Every measurement in this guide ran on `sustained`. No `turbo` run of this pack exists. |
+| `--depth` | `2` | The pack's maximum is 3. Depth 2 was 15% faster than depth 3 at temperature 1.0 and 8% faster in the greedy test. |
+| `--temperature`, `--top-p`, `--top-k` | `1.0`, `0.95`, `20` | The Qwen4 thinking sampler from the model card. The pack's metadata has the same values. |
 | `--no-stats-footer` | on | Stops the visible speed footer in the answer text. Coding clients need clean text. |
 
-**Note on the defaults.** The published `mtplx_runtime.json` of the pack now sets `recommended_profile: "sustained"` and `mtp_depth_default: 2`. The server reads these two values when you leave out `--profile` and `--depth`. In a test start with the two flags left out, `/health` showed `profile.name: sustained` and `depth: 2`, and one request ran at depth 2. A copy of the pack downloaded before 2026-12-06 has `turbo` and depth 3 in that file. No `turbo` run of this pack exists. So keep the two flags in the command, or download the pack again.
+**Shorter command.** The published `mtplx_runtime.json` of the pack sets `recommended_profile: "sustained"`, `mtp_depth_default: 2` and the sampler above. With a copy of the pack downloaded on or after 2026-12-06, this command gives the same settings:
+
+```sh
+uv run mtplx serve --model gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16 --download --no-stats-footer
+```
+
+In a test start with no profile, depth or sampler flags, `/health` showed `profile.name: sustained`, `depth: 2` and sampler 1.0 / 0.95 / 20, and one request ran at depth 2. A copy downloaded before 2026-12-06 has `turbo` and depth 3 in that file. For that copy, use the full command above, or download the pack again.
 
 ## Measured speed
 
@@ -101,6 +109,16 @@ The model thinks by default. The pack's chat template knows three effort levels:
 The mapping was checked against the pack's chat template. No speed was measured for any effort level.
 
 ## Other presets
+
+## Which settings for which job
+
+| Job | Settings | Status |
+|---|---|---|
+| Coding agent, default | The recommended command above | Measured: 66 tok/s at temperature 1.0, 78 tok/s greedy |
+| Greedy decoding | `--temperature 0`. Add `--no-mtp` if the output must equal plain decode | Measured: 78 tok/s with MTP, 43.6 tok/s with `--no-mtp` (thinking off). See Known issues |
+| Faster thinking | `--reasoning-effort low` | Mapping checked, speed not measured |
+| No thinking | The preset below | Not measured |
+| Long sessions with mixed text | `--depth 3 --adaptive-policy cost --adaptive-min-depth 2 --adaptive-start-depth 2` | 7% slower on short coding answers, long sessions not measured |
 
 **No thinking, fast chat.** The model card's non-thinking sampler. Read from the code and the template, not measured for speed.
 
