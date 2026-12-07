@@ -1,0 +1,208 @@
+# Serving Qwen4-35B-A3B Optimized Speed FP16
+
+How to serve `Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16` with `mtplx serve` on an M1 or M2 Mac, and which settings are measured.
+
+Status on 2026-12-06: the numbers below come from one Mac (M1 Ultra, 64 GB). Settings marked "not measured" are read from the code only.
+
+**Open question on exactness.** In a greedy test, output with MTP on was not always token-equal to output with MTP off (7 of 12 runs equal). The suspected cause is a fast kernel that only plain one-token steps use. A test with that kernel off is in progress. See "Known issues".
+
+## Before you start
+
+- **Code.** Use this fork on branch `feat/qwen4-moe`. Upstream MTPLX 2.13.3 does not load `qwen4_moe`.
+
+  ```sh
+  git clone -b feat/qwen4-moe https://github.com/gastonmorixe/MTPLX.git
+  cd MTPLX
+  uv sync
+  ```
+
+- **Pack.** `gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16` on Hugging Face, 37.44 GB (34.87 GiB), 29 files. A local folder also works as `--model`. All tests in this guide used a local folder. A download by repo id was not tested: add `--download` the first time, which downloads the pack if it is not in the cache.
+- **Mac.** FP16 is the build for M1 and M2, which have no native bfloat16. On M3 or newer, use the BF16 parent pack `Qwen4-35B-A3B-MTPLX-Optimized-Speed`.
+- **Memory.** On the 64 GB Mac the server planned a 48.0 GB engine budget, 22.9 GB of weights, and an 823,296-token context window. The 11.9 GB n-gram table streams from SSD. The catalog offers the pack from 36 GB. That floor is an estimate: only 64 GB was tested.
+
+## Recommended command
+
+```sh
+uv run mtplx serve \
+  --model gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16 \
+  --profile sustained \
+  --depth 2 \
+  --temperature 1.0 --top-p 0.95 --top-k 20 \
+  --host 127.0.0.1 --port 8000 \
+  --no-stats-footer
+```
+
+This is the measured configuration. It gave 66 tok/s decode on short coding prompts.
+
+| Flag | Value | Why |
+|---|---|---|
+| `--profile` | `sustained` | Every measurement in this guide ran on `sustained`. Pin it. See the warning below. |
+| `--depth` | `2` | The pack and the CLI both default to 3. Depth 2 was 15% faster in the test. |
+| `--temperature`, `--top-p`, `--top-k` | `1.0`, `0.95`, `20` | The Qwen4 thinking sampler from the model card. The pack's metadata states the same values, but the command-line default is 0.6. Set them so there is no doubt. |
+| `--no-stats-footer` | on | Stops the visible speed footer in the answer text. Coding clients need clean text. |
+
+**Warning about the default profile.** If you leave out `--profile`, the server now picks `turbo`, because the pack's `mtplx_runtime.json` says `recommended_profile: "turbo"`. That stamp was written after the tests. No `turbo` run of this pack was found in the logs, so its speed and stability on M1 are unknown. Use `sustained` until `turbo` is measured.
+
+## Measured speed
+
+M1 Ultra 64 GB, profile `sustained`, temperature 1.0, top-p 0.95, top-k 20, context copy off (`MTPLX_CONTEXT_COPY=0`). The raw logs are kept by the maintainer.
+
+**Through `mtplx serve`**, 3 coding prompts of 256 tokens each:
+
+| Mode | Decode tok/s | Per prompt | Verify ms | Draft ms |
+|---|---:|---|---:|---:|
+| `--depth 2` | **66.1** | 67.5, 66.3, 64.3 | 28.9 | 4.7 |
+| `--depth 3 --adaptive-policy cost` (min and start depth 2) | 61.4 | 64.9, 58.6, 60.8 | 32.4 | 6.0 |
+| `--depth 3` | 57.5 | 58.5, 54.9, 59.1 | 32.4 | 6.0 |
+
+All verify calls were compiled, with 0 fallbacks. No plain-decode run exists on these three prompts, so this table gives no speedup ratio. A plain-decode run through the server on a different prompt gave 42.7 tok/s.
+
+**Through the sweep tool** (`mtp-depth-sweep`), 4 coding prompts, with its own plain-decode baseline:
+
+| Mode | Decode tok/s | Against plain decode |
+|---|---:|---:|
+| Plain decode | 39.0 | 1.00x |
+| Depth 1 | 45.3 | 1.16x |
+| Depth 2 | 49.6 | 1.27x |
+| Depth 3 | 42.3 | 1.08x |
+
+The sweep tool is slower than the server because it runs one more forward pass after each rejected round. The server does not. That pass took 29% to 35% of decode time at depth 2 and 43% to 45% at depth 3.
+
+Both harnesses agree that depth 2 is faster than depth 3 on short coding answers. Three and four prompts are small samples.
+
+**Through `mtplx serve`, greedy** (temperature 0, thinking off, default settings with context copy on, 4 coding prompts of 256 tokens, same prompts for each mode):
+
+| Mode | Decode tok/s | Per prompt | Against plain decode |
+|---|---:|---|---:|
+| `--no-mtp` | 43.6 | 43.6, 43.5, 43.6, 43.5 | 1.00x |
+| `--depth 2` | 78.4 | 79.8, 80.3, 82.1, 71.3 | 1.80x |
+| `--depth 3` | 72.8 | 76.1, 75.3, 74.8, 64.8 | 1.67x |
+
+This is the only table with plain decode and MTP on the same prompts through the server. Greedy drafts are accepted more frequently than sampled drafts, so do not expect this ratio at temperature 1.0. Prompts 1 and 3 had 3 and 4 context-copy rounds. Prompts 2 and 4 had none.
+
+Why depth 2 wins: the third draft token is kept in only 10% to 19% of rounds, and a third draft costs about 5 ms more per round.
+
+Context copy was off for these numbers. In normal use it is on, and it is faster when the answer repeats text from the prompt (code edits, file rewrites).
+
+## Reasoning settings
+
+The model thinks by default. The pack's chat template knows three effort levels: `xhigh`, `high` and `low`.
+
+| `--reasoning-effort` | What the model gets |
+|---|---|
+| not set (`auto`) | `high` |
+| `low` | `low` |
+| `medium` | `high` |
+| `high` | `high` |
+| `xhigh` | `xhigh` |
+
+`medium` is not a level of this model, so the server sends `high`. `low` is the fastest thinking setting. To turn thinking off, use `--reasoning off` and do not set an effort.
+
+The mapping was checked against the pack's chat template. No speed was measured for any effort level.
+
+## Other presets
+
+**No thinking, fast chat.** The model card's non-thinking sampler. Read from the code and the template, not measured for speed.
+
+```sh
+uv run mtplx serve \
+  --model gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16 \
+  --profile sustained --depth 2 --reasoning off \
+  --temperature 0.7 --top-p 0.80 --top-k 20 --default-presence-penalty 1.5 \
+  --no-stats-footer
+```
+
+**Depth chosen each round.** Replace `--depth 2` with:
+
+```sh
+--depth 3 --adaptive-policy cost --adaptive-min-depth 2 --adaptive-start-depth 2
+```
+
+It was 7% slower than fixed depth 2 on short coding answers. It may do better on long mixed sessions. That is not measured.
+
+**Other devices on your network.** A key is required for any bind that is not localhost.
+
+```sh
+--host 0.0.0.0 --api-key-file ~/.mtplx/api-key
+```
+
+A missing key file is created and the key is printed once.
+
+**Cooler long runs.** Add `--fan-mode max` to hold the fans at maximum while the server runs.
+
+## Connect a client
+
+- OpenAI base URL: `http://127.0.0.1:8000/v1`
+- Model id: `mtplx-qwen4-35b-a3b-optimized-speed-fp16`
+- Chat page: `http://127.0.0.1:8000/`
+
+```sh
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mtplx-qwen4-35b-a3b-optimized-speed-fp16",
+       "messages":[{"role":"user","content":"Write a Python LRU cache class."}],
+       "max_tokens":256,"temperature":1.0,"top_p":0.95,"top_k":20}' \
+  | python3 -c 'import json,sys; s=json.load(sys.stdin)["mtplx_stats"]; print(s["decode_tok_s"], s["accepted_by_depth"], s["drafted_by_depth"])'
+```
+
+Image input and tool calls both passed a live check on this pack.
+
+## Check that the fast path is on
+
+```sh
+curl -s http://127.0.0.1:8000/health | python3 -m json.tool | less
+```
+
+Look for these values:
+
+- `profile.name` is `sustained` and `depth` is `2`.
+- `qwen4_install_reports.fixed_verify.installed` is `true` with `rows: [3, 4]`.
+- `qwen4_install_reports.m4_stage3.installed` is `true` with `max_abs_diff: 0.0`.
+- `qwen4_install_reports.verify_glue.items.qsa_rope.installed` is `true`.
+
+In each response, `mtplx_stats.graphbank.compiled_verify.fallback_calls` should be `0`. A number above 0 means some rounds ran on the slow path.
+
+## What the server turns on for you
+
+You do not need to set any of these. `mtplx serve` sets them for this model family unless you export a value yourself. The list is from the server log and `/health` of the measured runs on the M1 Ultra, except where it says so.
+
+- Compiled verify at widths 3 and 4, which is why depth 2 and depth 3 both run compiled.
+- Fused MoE kernels for the verify step, sized for this model.
+- Fused GatedDeltaNet input projections on 30 layers.
+- A fused hyper-connection read for plain one-token steps. It uses 8-bit copies of 16-bit weights. Its switch is on in `/health`, and the log has no line that turns it off. No counter confirms that it ran. See "Known issues".
+- The small 65,536-row draft output head and the one-sync draft chain.
+- Commit of a rejected round without a second forward pass.
+- Context copy from the prompt, and the SSD session cache.
+
+Off in the measured runs, by the server log:
+
+- The fused hyper-connection read for multi-row verify steps. It is off on M1 and M2, and the stock path serves it.
+- The pre-scatter draft read. The server declines it for this configuration.
+
+## Switches
+
+| Variable | Default | Use |
+|---|---|---|
+| `MTPLX_CONTEXT_COPY=0` | on | Turn prompt copy off. For clean benchmarks only. |
+| `MTPLX_QWEN4_MTP_INDEX_SHARE=1` | off | Reuse the sparse-attention selection across draft steps on prompts above about 2,050 tokens. It has unit tests (`tests/test_qwen4_mtp_index_share.py`). No live speed test yet. |
+| `MTPLX_RAMP_ENABLED=1` | off | Longer copy blocks for edit-heavy agent work. Upstream measured it on Qwen 3.8 27B, not on this pack. |
+
+## Known issues
+
+- **Greedy output with MTP on is not equal to greedy output with MTP off.** Measured through `mtplx serve` with its default settings (profile `sustained`, temperature 0, thinking off, 4 coding prompts, 256 tokens): depth 2 gave the same text as `--no-mtp` on 1 of 4 prompts, and depth 3 on 1 of 4. The other three answers are valid code but take a different path after the first changed token. Cause, as far as it is measured: a forward over one token and a forward over several tokens do not give bit-equal results at float16. In the plain model the first difference is in layer 0, in the dense float16 hyper-connection matmuls, at about one rounding step. It grows to as much as 0.85 at the logits. This is also true with all MTPLX kernel switches off: the sweep tool gave 7 of 12 equal runs with the switches on and 7 of 12 with them off. With the serve kernels the one-token path differs more. In one examined case (depth 1, kernel switches off), a replay of the exact forward calls of the speculative loop gave bit-equal state and logits, so the loop added no error there. The serve path and depths 2 and 3 are not examined in this way. Against a float32 reference, the pack has a mean KL of about 0.002 with and without the load-time fusions. If you need output that is equal to plain decode, use `--no-mtp`. Plain decode gave the same output in repeated sweep runs. In one test its output changed with the requests that ran before it in the same process. That is not explained yet.
+- **FP16 and BF16 packs do not give the same logits.** The upstream quality gate failed on one of its two rules: argmax agreement 93.75% (rule 90%), top-20 overlap 86.56% (rule 90%). The stored weights are equal. The cause is not known.
+- **The default profile is not the measured one.** See the warning above.
+
+## Not measured yet
+
+- Profile `turbo` on this pack.
+- Any Mac other than the M1 Ultra 64 GB, including every M2 and every Mac below 64 GB.
+- Speed with thinking off, and speed on prose.
+- Prompts longer than a few hundred tokens. Decode speed drops as context grows on this model family.
+- More than one request at a time.
+
+## If something is wrong
+
+- **Slower than 60 tok/s on short coding answers.** Check `depth` and `profile.name` in `/health`, then `fallback_calls`. Check that no other large model is loaded: 64 GB does not hold two.
+- **Template error about reasoning effort.** Your checkout is older than the effort fix. Update it, or send `low`, `high` or `xhigh`.
+- **A non-localhost `--host` does not start.** It needs `--api-key` or `--api-key-file`.
