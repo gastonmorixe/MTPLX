@@ -64,7 +64,7 @@ In a test start with no profile, depth or sampler flags, `/health` showed `profi
 
 ## Measured speed
 
-M1 Ultra 64 GB, profile `sustained`, temperature 1.0, top-p 0.95, top-k 20, context copy off (`MTPLX_CONTEXT_COPY=0`). The raw logs are kept by the maintainer. The first table below is from 2026-12-04, on a build before the tag. It is the only measurement of the adaptive policy, and the only one with context copy off. Its depth-2 number (66.05) is inside the range of the same row measured on the tagged code (61.3 to 71.4).
+M1 Ultra 64 GB, profile `sustained`, temperature 1.0, top-p 0.95, top-k 20, context copy off (`MTPLX_CONTEXT_COPY=0`). The raw logs are kept by the maintainer. The first table below is from 2026-12-04, on a build before the tag. It is the only measurement of the adaptive policy. Its depth-2 number (66.05) is inside the range of the same row measured on the tagged code (61.3 to 71.4).
 
 **Through `mtplx serve`**, 3 coding prompts of 256 tokens each:
 
