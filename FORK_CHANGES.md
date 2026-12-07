@@ -10,6 +10,8 @@ were modified in this fork, starting from upstream commit `b16e30ee`
 
 Fork: https://github.com/gastonmorixe/MTPLX, branch `feat/qwen4-moe`.
 
+Problems with this fork or this pack: please do not report them to upstream MTPLX, which does not support it. The Community tab of the model page (https://huggingface.co/gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16/discussions) is open for them. No support is promised.
+
 ## Purpose
 
 Run the Qwen4 open series (`model_type: qwen4_moe`, first `Qwen/Qwen4-35B-A3B`)
