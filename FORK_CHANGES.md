@@ -43,5 +43,7 @@ on MTPLX with its native MTP head, including on M1 and M2 Macs.
 - **Tests.** New `tests/test_qwen4_moe_*.py` and related files; some
   existing tests were updated for the dual-width verify behaviour (each
   change has a comment).
+- **Fork identity.** Version 2.13.3.1, a "Powered by MTPLX" line in the
+  `mtplx serve` start banner, and a fork notice at the top of the README.
 
 `git diff b16e30ee..feat/qwen4-moe` lists every modified file.

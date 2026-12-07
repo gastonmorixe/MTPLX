@@ -6,7 +6,7 @@ All notable user-facing changes to MTPLX. The format is based on
 
 ## [2.13.3.1] - 2026-12-07 (fork: gastonmorixe/MTPLX)
 
-- Adds Qwen4-35B-A3B (`qwen4_moe`) support. It loads on the existing `qwen4_exp` (Qwen 3.8 Flash Next) model family.
+- Adds Qwen4-35B-A3B (`qwen4_moe`) support. It loads on the existing `qwen4_exp` (Qwen 3.8 Flash Next) model family. Preview: see Known issues in the serving guide.
 - Adds the Qwen4-35B-A3B Optimized Speed FP16 pack (`gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16`) for M1 and M2 Macs.
 - Adds a serving guide: [docs/qwen4-35b-a3b-serving.md](docs/qwen4-35b-a3b-serving.md).
 - The `mtplx serve` start banner shows "Powered by MTPLX".

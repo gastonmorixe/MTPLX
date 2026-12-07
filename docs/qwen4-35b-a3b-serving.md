@@ -8,10 +8,10 @@ Status on 2026-12-06: the numbers below come from one Mac (M1 Ultra, 64 GB). Set
 
 ## Before you start
 
-- **Code.** Use this fork at tag `qwen4-moe-preview-2` (the tested code) or on branch `feat/qwen4-moe` (the same code with the newest docs). Upstream MTPLX 2.13.3 does not load `qwen4_moe`.
+- **Code.** Use this fork at tag `qwen4-moe-preview-3` (the tested code) or on branch `feat/qwen4-moe` (the same code with the newest docs). Upstream MTPLX 2.13.3 does not load `qwen4_moe`.
 
   ```sh
-  git clone -b qwen4-moe-preview-2 https://github.com/gastonmorixe/MTPLX.git
+  git clone -b qwen4-moe-preview-3 https://github.com/gastonmorixe/MTPLX.git
   cd MTPLX
   uv sync
   ```
