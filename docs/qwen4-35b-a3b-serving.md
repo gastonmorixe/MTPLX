@@ -16,7 +16,7 @@ Status on 2026-12-06: the numbers below come from one Mac (M1 Ultra, 64 GB). Set
   uv sync
   ```
 
-- **Pack.** `gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16` on Hugging Face, 37.44 GB (34.87 GiB), 29 files. A local folder also works as `--model`. With `--download`, the server first looks for the pack in `~/.mtplx/models` and in the Hugging Face cache, and downloads it only if no complete copy is there. Tested: the short command below, with the repo id, found the copy in `~/.mtplx/models`, downloaded nothing, and served at profile `sustained`, depth 2, sampler 1.0 / 0.95 / 20. A first download of the full pack was not tested.
+- **Pack.** `gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16` on Hugging Face, 37.44 GB (34.87 GiB), 29 files. A local folder also works as `--model`. With the pack already in `~/.mtplx/models`, the short command below with the repo id and `--download` started from the local copy, downloaded nothing, and served at profile `sustained`, depth 2, sampler 1.0 / 0.95 / 20. A first download from Hugging Face by this command was not tested.
 - **Mac.** FP16 is the build for M1 and M2, which have no native bfloat16. On M3 or newer, the BF16 pack `Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed` is the native choice. This fork tested only the FP16 pack, on an M1 Ultra with 64 GB, and did not load that BF16 pack.
 - **Memory.** On the 64 GB Mac the server planned a 48.0 GB engine budget, 22.9 GB of weights, and an 823,296-token context window. The 11.9 GB n-gram table streams from SSD. The catalog offers the pack from 36 GB. That floor is an estimate: only 64 GB was tested.
 
