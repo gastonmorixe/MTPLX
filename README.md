@@ -1,3 +1,11 @@
+> **Community fork.** This repository is a community fork of [youssofal/MTPLX](https://github.com/youssofal/MTPLX). It adds support for Qwen4-35B-A3B (`qwen4_moe`).
+>
+> - Get the code: `git clone -b qwen4-moe-preview-3 https://github.com/gastonmorixe/MTPLX.git`
+> - Model pack: [gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16](https://huggingface.co/gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16)
+> - How to serve it: [docs/qwen4-35b-a3b-serving.md](docs/qwen4-35b-a3b-serving.md). What the fork changes: [FORK_CHANGES.md](FORK_CHANGES.md).
+>
+> Upstream MTPLX does not support this fork. The install lines below (brew, pip) are upstream's and cannot load the Qwen4-35B-A3B pack.
+
 <div align="center">
 
 <img src="docs/assets/readme/hero.svg" alt="MTPLX" width="100%" />
