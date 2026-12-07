@@ -8,7 +8,8 @@
 #   MODEL_ROOT     where the source and the packs go   (default ~/.mtplx/models)
 #   FORGE_OUT      forge progress root                  (default ~/.mtplx/forge)
 #   MIN_FREE_GIB   free space needed before a download  (default 150)
-#   CLEAN_SOURCE=1 delete the downloaded bf16 source after the BF16 pack verifies
+#   CLEAN_SOURCE=1 is a no-op in this version (it deletes nothing). Delete
+#                  the downloaded bf16 source by hand if you need the space.
 #   SKIP_TUNE=1    do not run `mtplx tune --retune`
 #   PY             the mtplx venv python                 (default repo .venv)
 set -euo pipefail
@@ -93,19 +94,11 @@ else
   pack_done "${PARENT_DIR}" || die "build finished but ${PARENT_DIR} has no mtplx_runtime.json"
 fi
 
-# 3. Optional: drop the bf16 source to make room.
+# 3. CLEAN_SOURCE does nothing in this version. The forge download receipt
+# has no source folder key, so the script cannot find the exact source path.
+# Delete the bf16 source by hand if you need the space.
 if [[ "${CLEAN_SOURCE:-0}" == "1" ]]; then
-  # Delete only the folder forge recorded as this run's source, and only when
-  # it is a direct child of MODEL_ROOT whose config is the Qwen4 source.
-  src="$(grep -o '"source_dir": *"[^"]*"' "${FORGE_OUT}/${RUN_ID}/download.json" 2>/dev/null \
-    | sed 's/.*"\([^"]*\)"$/\1/')"
-  if [[ -n "${src}" && "$(dirname -- "${src}")" == "${MODEL_ROOT}" && -f "${src}/config.json" \
-        && ! -f "${src}/mtplx_runtime.json" ]] && grep -q '"qwen4_moe"' "${src}/config.json"; then
-    say "removing source ${src}"
-    rm -rf -- "${src}"
-  else
-    say "CLEAN_SOURCE: no recorded source folder to remove; delete it by hand if wanted"
-  fi
+  say "CLEAN_SOURCE is a no-op in this version"
 fi
 
 # 4. FP16 sibling for M1 and M2 (APFS clones, rewrites only bf16 regions).
