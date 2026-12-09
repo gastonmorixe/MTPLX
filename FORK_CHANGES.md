@@ -31,7 +31,7 @@ on MTPLX with its native MTP head, including on M1 and M2 Macs.
   (`qwen4_m4_*`), the fused QSA KV gather and the verify RoPE glue.
 - **Dual-width compiled verify.** The fixed verify lane compiles width 3
   (depth 2) and width 4 (depth 3).
-- **MTP.** `mtp_depth` is forwarded to the draft head; optional
+- **MTP.** `mtp_depth` is forwarded to the draft head. Optional:
   `MTPLX_QWEN4_MTP_INDEX_SHARE` (off by default).
 - **Forge.** Tokenizer and chat template promotion from `tokenizer-compat/`,
   `auto_map` stripped from JSON side files, `LICENSE`/`NOTICE` copied,
@@ -40,7 +40,7 @@ on MTPLX with its native MTP head, including on M1 and M2 Macs.
 - **Reasoning effort.** A codec for `qwen4_moe` that matches its chat
   template (levels xhigh, high, low).
 - **Catalog.** Local preview entries for Qwen4-35B-A3B packs.
-- **Tests.** New `tests/test_qwen4_moe_*.py` and related files; some
+- **Tests.** New `tests/test_qwen4_moe_*.py` and related files. Some
   existing tests were updated for the dual-width verify behaviour (each
   change has a comment).
 - **Fork identity.** Version 2.13.3.1, a "Powered by MTPLX" line in the
