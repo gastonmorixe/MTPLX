@@ -1570,31 +1570,6 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
             ).reshape(x.shape)
             shared = attention_gate(self.shared_expert(x), self.shared_expert_gate(x))
             return (y + shared).astype(x.dtype)
-        if (
-            # R05 experiment (MTPLX_R05_ROUTE_TAIL, default off): one decode
-            # row, the routing tail (softmax, top-k, gather, normalize) as one
-            # kernel. Experts and shared expert are the parent's own ops.
-            x.ndim == 3
-            and x.shape[0] == 1
-            and x.shape[1] == 1
-            and _r05_route_tail_enabled()
-            and current_attention_phase() != "decode_verify"
-            and getattr(self, "sharding_group", None) is None
-        ):
-            from mtplx.kernels import r05_route_tail
-
-            logits = self.gate(x)
-            if r05_route_tail.supports(int(logits.shape[-1]), int(self.top_k)):
-                inds, scores = r05_route_tail.route_tail(
-                    logits.reshape(-1), int(self.top_k), bool(self.norm_topk_prob)
-                )
-                inds = inds.reshape(1, 1, -1)
-                scores = scores.reshape(1, 1, -1)
-                y = self.switch_mlp(x, inds)
-                y = (y * scores[..., None]).sum(axis=-2)
-                shared_y = self.shared_expert(x)
-                shared_y = mx.sigmoid(self.shared_expert_gate(x)) * shared_y
-                return y + shared_y
         if _moe_prefill_combine_applies(self, x):
             return self._prefill_call(x)
         if (
@@ -2816,12 +2791,6 @@ def _r10_verify_enabled() -> bool:
 def _r05_attn_split_enabled() -> bool:
     # R05 experiment (default off): see Qwen4ExpTextModel._r05_decode_layers.
     raw = (os.environ.get("MTPLX_R05_ATTN_SPLIT") or "0").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
-def _r05_route_tail_enabled() -> bool:
-    # R05 experiment (default off): see mtplx/kernels/r05_route_tail.py.
-    raw = (os.environ.get("MTPLX_R05_ROUTE_TAIL") or "0").strip().lower()
     return raw in {"1", "true", "yes", "on"}
 
 
