@@ -137,10 +137,13 @@ from mtplx.server.prefill_safety import (
 )
 from mtplx.server.retry_prompt import served_prompt_with_appended_turn
 from mtplx.constrained import (
+    LLGUIDANCE_VERSION,
     ResponseFormatError,
     constraint_spec_from_response_format,
     tool_call_constraint_spec,
+    tool_call_format,
     tool_call_strict_enabled,
+    tool_call_strict_startup_error,
 )
 # Allocation failures the daemon survives as per-request memory errors
 # (mtplx.errors, shared with the generation's optional allocations).
@@ -227,6 +230,7 @@ from mtplx.reasoning_codecs import (
 )
 from mtplx.server.dashboard_state import DashboardState, InFlightHandle
 from mtplx.server.flight_recorder import FlightRecorder, resolve_flight_recorder
+from mtplx.server import log_render as _log_render
 from mtplx.server.stream_rate import PhaseRateMeter, decode_phase_for_fields
 from mtplx import thermal_pressure as _thermal_pressure
 from mtplx.server.served_window import served_execution_window
@@ -2345,6 +2349,115 @@ def _startup_line(text: str = "") -> None:
     _safe_stdout_print(text)
 
 
+def _emit_request_event(
+    payload: dict[str, Any], *, ensure_ascii: bool = False
+) -> None:
+    """Print one log event (mtplx_openai_generation, mtplx_tool_calls,
+    mtplx_ssd_session_cache_reconcile) to stdout.
+
+    MTPLX_LOG_FORMAT=json (and auto when stdout is not a TTY) prints the
+    JSON line byte for byte as before: the app's daemon log, scripts and
+    tests read it. Pretty mode prints a short human block instead
+    (mtplx/server/log_render.py); an event it does not know stays JSON.
+    """
+    if _log_render.pretty_enabled():
+        text = _log_render.render_event(
+            payload, color=_log_render.color_enabled()
+        )
+        if text is not None:
+            _safe_stdout_print(text)
+            return
+    _safe_stdout_print(json.dumps(payload, ensure_ascii=ensure_ascii))
+
+
+def _tool_call_strict_startup_line(tokenizer: Any) -> str | None:
+    """Startup proof that strict tool calls are on, or None when off.
+
+    Returns None when MTPLX_TOOL_CALL_STRICT is off (default logs stay
+    unchanged) or when no tokenizer is loaded. The format comes from
+    ``tool_call_format``, so MTPLX_TOOL_CALL_STRICT_FORMAT shows here too.
+    """
+    if not tool_call_strict_enabled() or tokenizer is None:
+        return None
+    # LLGUIDANCE_VERSION reads "llguidance@X.Y.Z derivre@..."; do not repeat
+    # the word "llguidance" in front of it.
+    version = str(LLGUIDANCE_VERSION)
+    if not version.startswith("llguidance"):
+        version = f"llguidance {version}"
+    return (
+        "[5/6] Strict tool calls: on "
+        f"({version}, format {tool_call_format(tokenizer)})"
+    )
+
+
+def _constraint_log_fields(
+    stats: Any, request_observability: Any
+) -> dict[str, Any]:
+    """Grammar-constraint fields for the mtplx_openai_generation log line.
+
+    Empty when the request ran without a grammar constraint, so
+    unconstrained log lines keep their keys.
+    """
+    stats = stats if isinstance(stats, dict) else {}
+    observability = (
+        request_observability if isinstance(request_observability, dict) else {}
+    )
+    if not stats.get("constraint_active") and not observability.get(
+        "constrained_decoding"
+    ):
+        return {}
+    fields: dict[str, Any] = {
+        "constrained": observability.get("constrained_decoding"),
+    }
+    if observability.get("tool_call_format"):
+        fields["tool_call_format"] = observability.get("tool_call_format")
+    fields["constraint_masked_steps"] = stats.get("constraint_masked_steps")
+    fields["constraint_mask_ms"] = round(
+        float(stats.get("constraint_mask_time_s") or 0.0) * 1000.0, 3
+    )
+    fields["constraint_completed"] = stats.get("constraint_completed")
+    return fields
+
+
+def _tool_call_names(tool_calls: Any) -> list[str]:
+    """Function names of OpenAI-shape tool calls (dicts or objects)."""
+    names: list[str] = []
+    for call in list(tool_calls or []):
+        function = (
+            call.get("function")
+            if isinstance(call, dict)
+            else getattr(call, "function", None)
+        )
+        name = (
+            function.get("name")
+            if isinstance(function, dict)
+            else getattr(function, "name", None)
+        )
+        if name is not None:
+            names.append(str(name))
+    return names
+
+
+def _tool_calls_log_line(
+    extraction: Any, request_observability: Any
+) -> dict[str, Any]:
+    """The mtplx_tool_calls log event for one parsed tool-call extraction."""
+    observability = (
+        request_observability if isinstance(request_observability, dict) else {}
+    )
+    calls = list(getattr(extraction, "tool_calls", None) or [])
+    names = _tool_call_names(calls)
+    return {
+        "event": "mtplx_tool_calls",
+        "parser_source": getattr(extraction, "parser_source", None),
+        "status": getattr(extraction, "status", None),
+        "calls": len(calls),
+        "names": names,
+        "constrained": observability.get("constrained_decoding") or None,
+        "tool_call_format": observability.get("tool_call_format"),
+    }
+
+
 def _apply_ngram_prewarm_choice(args: Any) -> str:
     """Resolve --ngram-prewarm / MTPLX_NGRAM_PREWARM; return what decided.
 
@@ -4128,6 +4241,11 @@ class ServerState:
                 self.chat_template_report.get("profile") or self.chat_template_profile
             )
         )
+        strict_line = _tool_call_strict_startup_line(
+            self.runtime.tokenizer if self.runtime is not None else None
+        )
+        if strict_line is not None:
+            _startup_line(strict_line)
         self.template_hash = (
             self.model_scheduler.submit_foreground(
                 _template_hash,
@@ -4684,9 +4802,11 @@ def _session_bank_cold_tier_from_args(args: argparse.Namespace) -> Any | None:
         # mtplx_openai_generation, so the app's daemon log carries it.
         if console:
             return
-        _safe_stdout_print(
-            json.dumps({"event": "mtplx_ssd_session_cache_reconcile", **summary}),
-            flush=True,
+        # ensure_ascii=True: this line was always printed with the json.dumps
+        # default, keep its bytes.
+        _emit_request_event(
+            {"event": "mtplx_ssd_session_cache_reconcile", **summary},
+            ensure_ascii=True,
         )
 
     return SessionBankColdTier(
@@ -16809,6 +16929,18 @@ def _chat_turn_segments_proven(
             return cached[1], cached[2]
         enabled, reason = _prove_chat_turn_segments(tokenizer)
         _CHAT_TURN_SEGMENT_PROOFS[tokenizer] = (fingerprint, enabled, reason)
+    if _log_render.pretty_enabled():
+        pretty = _log_render.render_event(
+            {
+                "event": "mtplx_chat_turn_segmentation",
+                "enabled": enabled,
+                "reason": reason,
+            },
+            color=_log_render.color_enabled(),
+        )
+        if pretty is not None:
+            _safe_stdout_print(pretty)
+            return enabled, reason
     _safe_stdout_print(
         "[mtplx] chat turn segmentation "
         + json.dumps(
@@ -28598,22 +28730,20 @@ def _record_stream_error_metric(
     if not bool(envelope.get("warmup")):
         state.last_request_at = time.time()
     if not bool(envelope.get("warmup")) and not _server_console_enabled(state):
-        _safe_stdout_print(
-            json.dumps(
-                {
-                    "event": "mtplx_openai_generation",
-                    "request_id": response_id,
-                    "mode": mode,
-                    "prompt_tokens": int(prompt_tokens),
-                    "completion_tokens": streamed_tokens,
-                    "finish_reason": "error",
-                    "error_kind": error_kind,
-                    "error_status": error_status,
-                    "error_detail": envelope["error_detail"],
-                    "elapsed_s": round(elapsed_s, 6),
-                },
-                ensure_ascii=False,
-            )
+        _emit_request_event(
+            {
+                "event": "mtplx_openai_generation",
+                "request_id": response_id,
+                "mode": mode,
+                "prompt_tokens": int(prompt_tokens),
+                "completion_tokens": streamed_tokens,
+                "finish_reason": "error",
+                "error_kind": error_kind,
+                "error_status": error_status,
+                "error_detail": envelope["error_detail"],
+                "elapsed_s": round(elapsed_s, 6),
+                **_constraint_log_fields(envelope, envelope),
+            }
         )
     try:
         state.dashboard.bus.publish(
@@ -32375,25 +32505,23 @@ def _finalize_batched_ar_generation(
     if not bool(
         (request_observability or {}).get("warmup")
     ) and not _server_console_enabled(state):
-        _safe_stdout_print(
-            json.dumps(
-                {
-                    "event": "mtplx_openai_generation",
-                    "scheduler_lane": "ar_batch",
-                    "prompt_tokens": generated.get("prompt_tokens"),
-                    "completion_tokens": completion_tokens,
-                    "max_tokens": stats.get("request_max_tokens"),
-                    "effective_max_tokens": stats.get("effective_max_tokens"),
-                    "finish_reason": generated.get("finish_reason"),
-                    "elapsed_s": round(request_elapsed_s, 6),
-                    "tok_s": round(float(generated.get("tok_s") or 0.0), 6),
-                    "end_to_end_tok_s": round(float(generated["end_to_end_tok_s"]), 6),
-                    "seed": stats.get("server_seed"),
-                    "mtp_disabled_reason": stats.get("mtp_disabled_reason"),
-                    "text_preview": str(generated.get("text") or "")[:120],
-                },
-                ensure_ascii=False,
-            )
+        _emit_request_event(
+            {
+                "event": "mtplx_openai_generation",
+                "scheduler_lane": "ar_batch",
+                "prompt_tokens": generated.get("prompt_tokens"),
+                "completion_tokens": completion_tokens,
+                "max_tokens": stats.get("request_max_tokens"),
+                "effective_max_tokens": stats.get("effective_max_tokens"),
+                "finish_reason": generated.get("finish_reason"),
+                "elapsed_s": round(request_elapsed_s, 6),
+                "tok_s": round(float(generated.get("tok_s") or 0.0), 6),
+                "end_to_end_tok_s": round(float(generated["end_to_end_tok_s"]), 6),
+                "seed": stats.get("server_seed"),
+                "mtp_disabled_reason": stats.get("mtp_disabled_reason"),
+                **_constraint_log_fields(stats, request_observability),
+                "text_preview": str(generated.get("text") or "")[:120],
+            }
         )
     if request_capture.capture_dir():
         request_capture.capture_outcome(
@@ -32578,25 +32706,23 @@ def _finalize_mtp_batch_generation(
     if not bool(
         (request_observability or {}).get("warmup")
     ) and not _server_console_enabled(state):
-        _safe_stdout_print(
-            json.dumps(
-                {
-                    "event": "mtplx_openai_generation",
-                    "scheduler_lane": "mtp_batch",
-                    "prompt_tokens": len(prompt_ids),
-                    "completion_tokens": completion_tokens,
-                    "max_tokens": stats.get("request_max_tokens"),
-                    "effective_max_tokens": stats.get("effective_max_tokens"),
-                    "finish_reason": generated.get("finish_reason"),
-                    "elapsed_s": round(request_elapsed_s, 6),
-                    "tok_s": round(float(generated.get("tok_s") or 0.0), 6),
-                    "end_to_end_tok_s": round(float(generated["end_to_end_tok_s"]), 6),
-                    "seed": stats.get("server_seed"),
-                    "mtp_batch_real_width": stats.get("mtp_batch_real_width"),
-                    "text_preview": str(generated.get("text") or "")[:120],
-                },
-                ensure_ascii=False,
-            )
+        _emit_request_event(
+            {
+                "event": "mtplx_openai_generation",
+                "scheduler_lane": "mtp_batch",
+                "prompt_tokens": len(prompt_ids),
+                "completion_tokens": completion_tokens,
+                "max_tokens": stats.get("request_max_tokens"),
+                "effective_max_tokens": stats.get("effective_max_tokens"),
+                "finish_reason": generated.get("finish_reason"),
+                "elapsed_s": round(request_elapsed_s, 6),
+                "tok_s": round(float(generated.get("tok_s") or 0.0), 6),
+                "end_to_end_tok_s": round(float(generated["end_to_end_tok_s"]), 6),
+                "seed": stats.get("server_seed"),
+                "mtp_batch_real_width": stats.get("mtp_batch_real_width"),
+                **_constraint_log_fields(stats, request_observability),
+                "text_preview": str(generated.get("text") or "")[:120],
+            }
         )
     if request_capture.capture_dir():
         request_capture.capture_outcome(
@@ -35168,25 +35294,23 @@ def _run_generation(
     if not bool(
         (request_observability or {}).get("warmup")
     ) and not _server_console_enabled(state):
-        _safe_stdout_print(
-            json.dumps(
-                {
-                    "event": "mtplx_openai_generation",
-                    "prompt_tokens": last["prompt_tokens"],
-                    "completion_tokens": last["completion_tokens"],
-                    "max_tokens": last["stats"].get("request_max_tokens"),
-                    "effective_max_tokens": last["stats"].get("effective_max_tokens"),
-                    "finish_reason": last.get("finish_reason"),
-                    "elapsed_s": round(float(last["elapsed_s"]), 6),
-                    "tok_s": round(float(last["tok_s"]), 6),
-                    "end_to_end_tok_s": round(float(last["end_to_end_tok_s"]), 6),
-                    "seed": last["stats"].get("server_seed"),
-                    "attempts": last["stats"].get("server_attempts"),
-                    "blank_retries": last["stats"].get("server_blank_retries"),
-                    "text_preview": str(last["text"])[:120],
-                },
-                ensure_ascii=False,
-            )
+        _emit_request_event(
+            {
+                "event": "mtplx_openai_generation",
+                "prompt_tokens": last["prompt_tokens"],
+                "completion_tokens": last["completion_tokens"],
+                "max_tokens": last["stats"].get("request_max_tokens"),
+                "effective_max_tokens": last["stats"].get("effective_max_tokens"),
+                "finish_reason": last.get("finish_reason"),
+                "elapsed_s": round(float(last["elapsed_s"]), 6),
+                "tok_s": round(float(last["tok_s"]), 6),
+                "end_to_end_tok_s": round(float(last["end_to_end_tok_s"]), 6),
+                "seed": last["stats"].get("server_seed"),
+                "attempts": last["stats"].get("server_attempts"),
+                "blank_retries": last["stats"].get("server_blank_retries"),
+                **_constraint_log_fields(last["stats"], request_observability),
+                "text_preview": str(last["text"])[:120],
+            }
         )
     if request_capture.capture_dir():
         request_capture.capture_outcome(
@@ -41959,6 +42083,10 @@ def create_app(state: ServerState) -> FastAPI:
         request_observability["request_received_monotonic_s"] = request_received_monotonic_s
         if constraint_spec is not None:
             request_observability["constrained_decoding"] = constraint_spec.source_type
+            if constraint_spec.tool_call_format is not None:
+                request_observability["tool_call_format"] = (
+                    constraint_spec.tool_call_format
+                )
         if vision_splice is not None:
             request_observability["request_vision_images"] = len(vision_images)
             request_observability["request_vision_rows"] = vision_splice.total_rows
@@ -45192,6 +45320,21 @@ def create_app(state: ServerState) -> FastAPI:
                                 stats["tool_calls_emitted"] = len(
                                     assistant_tool_calls or []
                                 )
+                                if not bool(
+                                    (request_observability or {}).get("warmup")
+                                ) and not _server_console_enabled(state):
+                                    tool_event = _tool_calls_log_line(
+                                        extraction, request_observability
+                                    )
+                                    tool_event["parser_source"] = stats[
+                                        "tool_parser_source"
+                                    ]
+                                    tool_event["status"] = stats["tool_parse_status"]
+                                    tool_event["calls"] = stats["tool_calls_emitted"]
+                                    tool_event["names"] = _tool_call_names(
+                                        assistant_tool_calls
+                                    )
+                                    _emit_request_event(tool_event)
                                 stats["raw_tool_markup_suppressed"] = bool(
                                     extraction.raw_tool_markup_suppressed
                                     or streamed_tool_deltas_emitted
@@ -46201,6 +46344,13 @@ def create_app(state: ServerState) -> FastAPI:
             generated["stats"]["raw_tool_markup_suppressed"] = bool(
                 extraction.raw_tool_markup_suppressed
             )
+            if not bool(
+                (request_observability or {}).get("warmup")
+            ) and not _server_console_enabled(state):
+                tool_event = _tool_calls_log_line(extraction, request_observability)
+                tool_event["calls"] = len(tool_calls or [])
+                tool_event["names"] = _tool_call_names(tool_calls)
+                _emit_request_event(tool_event)
         else:
             tool_calls = None
             extraction = None
@@ -48760,8 +48910,20 @@ def _startup_api_key_line(args: Any) -> str:
     return "API key: leave blank for localhost"
 
 
+def _enforce_tool_call_strict_startup() -> None:
+    """Refuse to start when MTPLX_TOOL_CALL_STRICT is on and llguidance cannot load.
+
+    Runs before the model loads. The per-request 400 stays as a second guard.
+    """
+    error = tool_call_strict_startup_error()
+    if error is not None:
+        print(f"error: {error}", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    _enforce_tool_call_strict_startup()
     validate_server_security_args(args)
     set_stream_stall_deadline_s(getattr(args, "stream_stall_deadline_s", None))
     try:
