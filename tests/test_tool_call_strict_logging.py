@@ -210,3 +210,28 @@ def test_startup_line_shows_format_override(monkeypatch):
     line = server._tool_call_strict_startup_line(_Tokenizer(_XML_TEMPLATE))
     assert line is not None
     assert line.endswith("format json)")
+
+
+# has_tools and the final finish_reason (pretty logs hold "stop" for tools)
+
+
+def test_has_tools_log_field():
+    assert server._has_tools_log_field(None) == {}
+    assert server._has_tools_log_field({"warmup": True}) == {}
+    assert server._has_tools_log_field({"request_has_tools": True}) == {"has_tools": True}
+    assert server._has_tools_log_field({"request_has_tools": False}) == {"has_tools": False}
+
+
+@pytest.mark.parametrize(
+    ("finish", "calls", "expected"),
+    [
+        ("stop", 3, "tool_calls"),
+        ("tool_calls", 1, "tool_calls"),
+        ("length", 2, "length"),
+        ("stop", 0, "stop"),
+        ("length", 0, "length"),
+        (None, 0, None),
+    ],
+)
+def test_tool_event_finish_reason(finish, calls, expected):
+    assert server._tool_event_finish_reason(finish, calls) == expected

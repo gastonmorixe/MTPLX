@@ -323,3 +323,237 @@ def test_pretty_request_sequence_has_single_blank_lines(monkeypatch, capsys):
     blocks = out.strip("\n").split("\n\n")
     assert len(blocks) == 3
     assert blocks[0].split("\n")[-1].startswith("    tool ")
+
+
+# Phase 6 (log polish): tool line, finish word, warmup and replay lines
+
+TOOL_LIVE = {
+    "event": "mtplx_tool_calls",
+    "parser_source": "streaming_translator",
+    "status": "success",
+    "calls": 8,
+    "names": ["WebSearch"] * 8,
+    "constrained": "tool_call_strict",
+    "tool_call_format": "qwen_xml",
+    "finish_reason": "tool_calls",
+}
+
+TOOL_NONE = {
+    "event": "mtplx_tool_calls",
+    "parser_source": "none",
+    "status": "no_tool",
+    "calls": 0,
+    "names": [],
+    "constrained": "tool_call_strict",
+    "tool_call_format": "qwen_xml",
+    "finish_reason": "stop",
+}
+
+WARMUP = {
+    "state": "done",
+    "elapsed_s": 4.267,
+    "resubmits": 0,
+    "steps": [
+        {"kind": "gqa_packed_pipelines", "state": "skipped", "elapsed_s": 0.0},
+        {"kind": "ladder", "context": 512, "state": "ok", "elapsed_s": 0.848, "tok_s": 48.28},
+        {"kind": "ladder", "context": 2560, "state": "ok", "elapsed_s": 2.61, "tok_s": 72.86},
+    ],
+}
+
+
+@pytest.mark.parametrize("status", ["no_tool", "none", "no_tool_calls", None])
+def test_no_call_tool_line_is_hidden(status):
+    assert _plain({**TOOL_NONE, "status": status}) == ""
+
+
+def test_no_call_tool_event_prints_nothing_in_pretty(monkeypatch, capsys):
+    assert _emit(monkeypatch, capsys, "pretty", TOOL_NONE) == ""
+
+
+def test_no_call_tool_event_json_unchanged(monkeypatch, capsys):
+    out = _emit(monkeypatch, capsys, "json", TOOL_NONE)
+    assert out == json.dumps(TOOL_NONE, ensure_ascii=False) + "\n"
+
+
+def test_failed_parse_stays_visible_in_red():
+    payload = {
+        **TOOL_NONE,
+        "parser_source": "qwen3_coder",
+        "status": "malformed_as_content",
+    }
+    assert _plain(payload) == (
+        "    → stop no call · qwen3_coder · malformed_as_content · strict qwen_xml"
+    )
+    colored = log_render.render_event(payload, color=True)
+    assert "\x1b[31mmalformed_as_content\x1b[0m" in colored
+    assert "\x1b[33mno call\x1b[0m" in colored
+
+
+def test_repeated_names_collapse_in_first_seen_order():
+    assert _plain(TOOL_LIVE) == (
+        "    → tool_calls WebSearch ×8 · streaming · success · strict qwen_xml"
+    )
+    mixed = {**TOOL_LIVE, "calls": 6, "names": ["Fetch", "WebSearch", "Fetch"] + ["WebSearch"] * 3}
+    assert _plain(mixed).startswith("    → tool_calls Fetch ×2, WebSearch ×4 · ")
+    order = {**TOOL_LIVE, "calls": 5, "names": ["Fetch"] + ["WebSearch"] * 4}
+    assert "Fetch, WebSearch ×4 ·" in _plain(order)
+
+
+def test_parser_source_short_name():
+    assert "streaming_translator" not in _plain(TOOL_LIVE)
+    assert " · streaming · " in _plain(TOOL_LIVE)
+
+
+def _narrow(monkeypatch, columns):
+    class _Cols:
+        lines = 24
+
+    _Cols.columns = columns
+    monkeypatch.setattr(log_render.shutil, "get_terminal_size", lambda *_: _Cols())
+
+
+def test_tool_line_never_cuts_a_name_mid_word(monkeypatch):
+    names = [f"Tool{i}Name" for i in range(12)]
+    payload = {**TOOL_LIVE, "calls": 12, "names": names}
+    for columns in (40, 50, 60, 80, 100):
+        _narrow(monkeypatch, columns)
+        line = _plain(payload)
+        assert len(line) <= columns
+        segments = line.removeprefix("    → tool_calls ").split(" · ")
+        listed = segments[0].split(" +")[0].split(", ")
+        # every listed name is whole, and the rest is counted
+        assert all(name in names for name in listed)
+        assert segments[0] == ", ".join(names) or segments[0].endswith(
+            f" +{len(names) - len(listed)} more"
+        )
+        # only the final segment may carry a cut mark
+        assert all("…" not in seg for seg in segments[:-1])
+
+
+def test_tool_line_cuts_only_the_final_segment(monkeypatch):
+    _narrow(monkeypatch, 60)
+    payload = {**TOOL_LIVE, "calls": 1, "names": ["WebSearch"]}
+    line = _plain(payload)
+    assert len(line) <= 60
+    assert line.startswith("    → tool_calls WebSearch · streaming · success")
+
+
+def test_tool_line_without_finish_keeps_old_head():
+    assert _plain(TOOL).startswith("    tool Bash, WebSearch · ")
+
+
+def test_finish_word_held_on_a_tool_turn():
+    line = _plain({**GEN_OK, "has_tools": True}).split("\n")[1]
+    assert line == "  ✓ 6630 → 93 tok  73.8 tok/s  1.53 s"
+
+
+def test_finish_word_shown_without_tools():
+    line = _plain({**GEN_OK, "has_tools": False}).split("\n")[1]
+    assert line.endswith("  stop")
+
+
+@pytest.mark.parametrize(
+    ("finish", "shown"),
+    [("length", "length (max 16384)"), ("error", "error"), ("tool_calls", "tool_calls")],
+)
+def test_non_stop_finish_always_shown_on_tool_turn(finish, shown):
+    line = _plain({**GEN_OK, "has_tools": True, "finish_reason": finish}).split("\n")[1]
+    assert line.endswith(shown)
+
+
+def test_generation_json_keeps_has_tools_key(monkeypatch, capsys):
+    payload = {**GEN_OK, "has_tools": True}
+    out = _emit(monkeypatch, capsys, "json", payload)
+    assert out == json.dumps(payload, ensure_ascii=False) + "\n"
+
+
+def test_tool_turn_sequence(monkeypatch, capsys):
+    monkeypatch.setenv(log_render.LOG_FORMAT_ENV, "pretty")
+    log_render.reset_log_format_cache()
+    gen = {**GEN_CONSTRAINED, "finish_reason": "stop", "has_tools": True}
+    for payload in (gen, TOOL_LIVE, {**gen, "text_preview": "Hi"}, TOOL_NONE):
+        server._emit_request_event(payload)
+    out = capsys.readouterr().out
+    assert "\n\n\n" not in out
+    first, second = out.strip("\n").split("\n\n")
+    assert first.split("\n")[-1] == (
+        "    → tool_calls WebSearch ×8 · streaming · success · strict qwen_xml"
+    )
+    assert second.split("\n")[-1] == '    "Hi"'
+    assert "stop" not in out
+
+
+def test_background_warmup_line():
+    assert log_render.render_background_warmup(WARMUP, color=False) == (
+        "\n  · warmup done 4.3 s · ladder 512 48.3 tok/s · 2560 72.9 tok/s · 1 skipped"
+    )
+    colored = log_render.render_background_warmup(WARMUP, color=True)
+    assert _ANSI.sub("", colored) == log_render.render_background_warmup(WARMUP, color=False)
+    assert "\x1b[2m" in colored
+
+
+def test_background_warmup_abandoned_is_yellow():
+    summary = {**WARMUP, "state": "abandoned_busy", "resubmits": 2}
+    text = log_render.render_background_warmup(summary, color=True)
+    assert "\x1b[33mwarmup abandoned_busy 4.3 s" in text
+    assert "2 resubmits" in text
+
+
+def test_background_warmup_print(monkeypatch, capsys):
+    for fmt in ("json", "auto"):
+        monkeypatch.setenv(log_render.LOG_FORMAT_ENV, fmt)
+        log_render.reset_log_format_cache()
+        server._print_background_warmup_summary(WARMUP)
+        assert capsys.readouterr().out == (
+            "[mtplx] background warmup " + json.dumps(WARMUP, ensure_ascii=False) + "\n"
+        )
+    monkeypatch.setenv(log_render.LOG_FORMAT_ENV, "pretty")
+    log_render.reset_log_format_cache()
+    server._print_background_warmup_summary(WARMUP)
+    assert capsys.readouterr().out == (
+        log_render.render_background_warmup(WARMUP, color=False) + "\n"
+    )
+
+
+def test_replay_installed_line():
+    assert log_render.render_replay_installed(
+        "staged_sidecar", "host_ledger", "stock", color=False
+    ) == "\n  · qwen4 verify replay installed (staged_sidecar, host_ledger, kv_gather=stock)"
+
+
+_RECEIPT = {
+    "aux_route": "staged_sidecar",
+    "aux_inputs": "host_ledger",
+    "boundary": "both",
+    "donate": True,
+    "kv_gather": "stock",
+    "positions": "text",
+}
+
+
+def test_replay_receipt_pretty_prints_once(monkeypatch, capsys):
+    from mtplx import graphbank
+
+    monkeypatch.setattr(graphbank, "_FIXED_M4_INSTALL_RECEIPTS", 0)
+    monkeypatch.setenv(log_render.LOG_FORMAT_ENV, "pretty")
+    log_render.reset_log_format_cache()
+    for _ in range(5):
+        graphbank._print_fixed_m4_install_receipt(**_RECEIPT)
+    assert capsys.readouterr().out == (
+        "\n  · qwen4 verify replay installed (staged_sidecar, host_ledger, kv_gather=stock)\n"
+    )
+
+
+def test_replay_receipt_json_unchanged(monkeypatch, capsys):
+    from mtplx import graphbank
+
+    monkeypatch.setattr(graphbank, "_FIXED_M4_INSTALL_RECEIPTS", 0)
+    monkeypatch.setenv(log_render.LOG_FORMAT_ENV, "json")
+    log_render.reset_log_format_cache()
+    for _ in range(5):
+        graphbank._print_fixed_m4_install_receipt(**_RECEIPT)
+    line = (
+        "[qwen4-fixed-M4-verify] replay installed: aux=staged_sidecar "
+        "inputs=host_ledger boundary=both donate=True kv_gather=stock positions=text\n"
+    )
+    assert capsys.readouterr().out == line * 3

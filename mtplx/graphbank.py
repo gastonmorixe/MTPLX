@@ -1689,6 +1689,48 @@ VERIFY_SPEC_KIND_QSA = "qsa"
 # for every request).
 _FIXED_M4_INSTALL_RECEIPTS = 0
 
+
+def _print_fixed_m4_install_receipt(
+    *,
+    aux_route: Any,
+    aux_inputs: Any,
+    boundary: Any,
+    donate: Any,
+    kv_gather: Any,
+    positions: str,
+) -> None:
+    """Announce a fixed-M4 replay install (the first 3 per process).
+
+    Pretty server logs (mtplx/server/log_render.py) print one dim line for
+    the first install only. Other formats keep the bracketed line.
+    """
+    global _FIXED_M4_INSTALL_RECEIPTS
+    if _FIXED_M4_INSTALL_RECEIPTS >= 3:
+        return
+    _FIXED_M4_INSTALL_RECEIPTS += 1
+    # Lazy import: log_render imports nothing from mtplx and
+    # mtplx/server/__init__.py imports nothing, so there is no cycle.
+    from .server import log_render as _log_render
+
+    if _log_render.pretty_enabled():
+        if _FIXED_M4_INSTALL_RECEIPTS == 1:
+            print(
+                _log_render.render_replay_installed(
+                    aux_route,
+                    aux_inputs,
+                    kv_gather,
+                    color=_log_render.color_enabled(),
+                ),
+                flush=True,
+            )
+        return
+    print(
+        "[qwen4-fixed-M4-verify] replay installed: "
+        f"aux={aux_route} inputs={aux_inputs} boundary={boundary} "
+        f"donate={donate} kv_gather={kv_gather} positions={positions}",
+        flush=True,
+    )
+
 TAPE_CAPTURE_KEYS = ("conv_states", "conv_out", "g", "state_in", "tape")
 STANDARD_CAPTURE_KEYS = ("conv_states", "states")
 _UNSUPPORTED_CAPTURE_BACKENDS = {
@@ -3174,17 +3216,14 @@ class CompiledVerifyBank:
         # first installs per process announce it in the serve log, so an A/B
         # can prove the staged sidecar lane ran rather than the materialized
         # PLE embedding.
-        global _FIXED_M4_INSTALL_RECEIPTS
-        if _FIXED_M4_INSTALL_RECEIPTS < 3:
-            _FIXED_M4_INSTALL_RECEIPTS += 1
-            print(
-                "[qwen4-fixed-M4-verify] replay installed: "
-                f"aux={aux_route} inputs={aux_inputs} boundary={boundary} "
-                f"donate={self._fixed_m4_dispatch['donate']} kv_gather={kv_gather} "
-                "positions="
-                + ("text" if self._rope_delta is None else "vision_delta"),
-                flush=True,
-            )
+        _print_fixed_m4_install_receipt(
+            aux_route=aux_route,
+            aux_inputs=aux_inputs,
+            boundary=boundary,
+            donate=self._fixed_m4_dispatch["donate"],
+            kv_gather=kv_gather,
+            positions="text" if self._rope_delta is None else "vision_delta",
+        )
 
     def fixed_m4_capacity_receipt(self) -> dict[str, Any] | None:
         """The installed fixed-M4 bank's capacity, for the Route Tape.

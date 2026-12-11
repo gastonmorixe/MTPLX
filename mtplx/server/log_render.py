@@ -38,7 +38,9 @@ __all__ = [
     "color_enabled",
     "log_format",
     "pretty_enabled",
+    "render_background_warmup",
     "render_event",
+    "render_replay_installed",
     "reset_log_format_cache",
 ]
 
@@ -246,7 +248,11 @@ def _render_generation(payload: dict[str, Any], color: bool) -> str:
     elapsed = _fmt_seconds(payload.get("elapsed_s"))
     if elapsed:
         parts.append(elapsed)
-    if finish:
+    # On a turn with tools the generation event prints BEFORE tool parsing,
+    # so its "stop" is not final yet: the tool line carries the final finish.
+    # length and error always show here.
+    pending = bool(payload.get("has_tools")) and finish == "stop"
+    if finish and not pending:
         label = finish
         if finish == "length":
             cap = _int(payload.get("effective_max_tokens") or payload.get("max_tokens"))
@@ -314,30 +320,98 @@ def _render_generation(payload: dict[str, Any], color: bool) -> str:
     return "\n".join(lines)
 
 
+_TOOL_OK_STATUSES = frozenset({"success", "parsed", "ok"})
+_TOOL_NONE_STATUSES = frozenset({"", "none", "no_tool", "no_tools", "no_tool_calls"})
+_PARSER_SOURCE_SHORT = {"streaming_translator": "streaming"}
+
+
+def _collapse_names(names: list[str]) -> list[str]:
+    """``["A", "B", "A"]`` -> ``["A ×2", "B"]``, first-seen order."""
+    counts: dict[str, int] = {}
+    for name in names:
+        counts[name] = counts.get(name, 0) + 1
+    return [name if n == 1 else f"{name} ×{n}" for name, n in counts.items()]
+
+
+def _fit_segments(
+    head: str, names: list[str], rest: list[tuple[str, str | None]], room: int
+) -> tuple[str, list[tuple[str, str | None]]]:
+    """Fit the tool line in ``room`` chars without a cut inside a word.
+
+    First drop trailing names into "+N more". Then, if still too long, cut
+    only the final segment. Returns the names text and the segments.
+    """
+    sep = len(_SEP)
+
+    def size(names_text: str, segs: list[tuple[str, str | None]]) -> int:
+        parts = [names_text] if names_text else []
+        parts += [text for text, _ in segs]
+        return len(head) + sep * max(0, len(parts) - 1) + sum(map(len, parts))
+
+    names_text = ", ".join(names)
+    keep = len(names)
+    while keep > 1 and size(names_text, rest) > room:
+        keep -= 1
+        names_text = ", ".join(names[:keep]) + f" +{len(names) - keep} more"
+    segs = list(rest)
+    while segs and size(names_text, segs) > room:
+        last_text, last_code = segs[-1]
+        spare = room - size(names_text, segs[:-1]) - sep
+        if spare >= 6:
+            segs[-1] = (last_text[: spare - 1] + "…", last_code)
+            break
+        segs.pop()
+    return names_text, segs
+
+
 def _render_tool_calls(payload: dict[str, Any], color: bool) -> str:
+    """The tool line under its request block, or "" for a plain no-call turn.
+
+    A turn with no call and a no-tool status prints nothing (the JSON event
+    is unchanged). A failed parse (any other status) stays visible.
+    """
     paint = _paint(color)
-    names = [str(name) for name in list(payload.get("names") or [])]
     calls = _int(payload.get("calls")) or 0
-    if names:
-        head = ", ".join(names)
-    elif calls:
-        head = _plural(calls, "call")
-    else:
-        head = paint("no call", _YELLOW)
-    bits = [head]
-    if payload.get("parser_source"):
-        bits.append(str(payload.get("parser_source")))
-    status = payload.get("status")
+    status = str(payload.get("status") or "")
+    if calls == 0 and status in _TOOL_NONE_STATUSES:
+        return ""
+    names = _collapse_names([str(name) for name in list(payload.get("names") or [])])
+    failed = calls == 0 and status not in _TOOL_OK_STATUSES
+    if not names:
+        names = [_plural(calls, "call") if calls else "no call"]
+    names_code = _YELLOW if not calls else None
+
+    rest: list[tuple[str, str | None]] = []
+    source = payload.get("parser_source")
+    if source:
+        rest.append((_PARSER_SOURCE_SHORT.get(str(source), str(source)), None))
     if status:
-        ok = str(status) in ("success", "parsed", "ok")
-        bits.append(str(status) if ok else paint(str(status), _YELLOW))
+        if status in _TOOL_OK_STATUSES:
+            rest.append((status, None))
+        else:
+            rest.append((status, _RED if failed else _YELLOW))
     if payload.get("constrained"):
         strict = "strict"
         if payload.get("tool_call_format"):
             strict += f" {payload.get('tool_call_format')}"
-        bits.append(strict)
-    text = _clip(_SEP.join(bits), _width() - len(_DETAIL) - 6)
-    return f"{_DETAIL}{paint('tool', _DIM)} {text}"
+        rest.append((strict, None))
+
+    finish = str(payload.get("finish_reason") or "")
+    if finish:
+        finish_code = _RED if finish in ("error", "length") else None
+        head_plain = f"→ {finish} "
+        head = f"{paint('→', _DIM)} " + (
+            paint(finish, finish_code) if finish_code else finish
+        ) + " "
+    else:
+        head_plain = "tool "
+        head = f"{paint('tool', _DIM)} "
+
+    room = _width() - len(_DETAIL) - 6
+    names_text, segs = _fit_segments(head_plain, names, rest, room)
+    parts = [paint(names_text, names_code) if names_code else names_text]
+    parts += [paint(text, code) if code else text for text, code in segs]
+    return f"{_DETAIL}{head}" + _SEP.join(parts)
 
 
 def _render_session_cache(payload: dict[str, Any], color: bool) -> str:
@@ -380,6 +454,63 @@ def _render_chat_turn_segmentation(payload: dict[str, Any], color: bool) -> str:
     return "\n".join(["", f"{_INDENT}{paint('·', _DIM)} {paint(body, _DIM)}"])
 
 
+def render_background_warmup(summary: dict[str, Any], *, color: bool) -> str:
+    """One dim line for the "[mtplx] background warmup" summary.
+
+    ``summary`` is the dict that JSON mode prints after the prefix.
+    """
+    paint = _paint(color)
+    state = str(summary.get("state") or "?")
+    head = "warmup " + ("done" if state == "done" else state)
+    elapsed = _num(summary.get("elapsed_s"))
+    if elapsed is not None:
+        head += f" {elapsed:.1f} s"
+    bits = [head]
+    ladder: list[str] = []
+    other_ok: list[str] = []
+    counts: dict[str, int] = {}
+    for step in list(summary.get("steps") or []):
+        if not isinstance(step, dict):
+            continue
+        step_state = str(step.get("state") or "?")
+        kind = str(step.get("kind") or "?")
+        if step_state == "ok":
+            if kind == "ladder":
+                rung = str(step.get("context") or "?")
+                tok_s = _num(step.get("tok_s"))
+                if tok_s is not None:
+                    rung += f" {tok_s:.1f} tok/s"
+                ladder.append(rung)
+            else:
+                other_ok.append(kind)
+        else:
+            counts[step_state] = counts.get(step_state, 0) + 1
+    if ladder:
+        bits.append("ladder " + ladder[0])
+        bits.extend(ladder[1:])
+    bits.extend(other_ok)
+    for step_state, count in counts.items():
+        bits.append(f"{count} {step_state}")
+    resubmits = _int(summary.get("resubmits")) or 0
+    if resubmits:
+        bits.append(_plural(resubmits, "resubmit"))
+    body = _clip(_SEP.join(bits), _width() - len(_INDENT) - 4)
+    code = _DIM if state == "done" else _YELLOW
+    return "\n".join(["", f"{_INDENT}{paint('·', _DIM)} {paint(body, code)}"])
+
+
+def render_replay_installed(
+    aux_route: Any, aux_inputs: Any, kv_gather: Any, *, color: bool
+) -> str:
+    """One dim line for the first qwen4 fixed-M4 verify replay install."""
+    paint = _paint(color)
+    body = (
+        f"qwen4 verify replay installed ({aux_route}, {aux_inputs}, "
+        f"kv_gather={kv_gather})"
+    )
+    return "\n".join(["", f"{_INDENT}{paint('·', _DIM)} {paint(body, _DIM)}"])
+
+
 _RENDERERS: dict[str, Callable[[dict[str, Any], bool], str]] = {
     "mtplx_openai_generation": _render_generation,
     "mtplx_tool_calls": _render_tool_calls,
@@ -392,7 +523,8 @@ def render_event(payload: dict[str, Any], *, color: bool) -> str | None:
     """The pretty text for one log event, or None for an unknown event.
 
     The text has no trailing newline (``print`` adds it). A block that
-    starts a new part starts with an empty line.
+    starts a new part starts with an empty line. An empty string means
+    "print nothing" (a tool event for a turn with no call).
     """
     if not isinstance(payload, dict):
         return None

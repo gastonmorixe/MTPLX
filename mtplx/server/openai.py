@@ -2365,9 +2365,29 @@ def _emit_request_event(
             payload, color=_log_render.color_enabled()
         )
         if text is not None:
-            _safe_stdout_print(text)
+            # "" means the event has nothing to show (a no-call tool turn).
+            if text:
+                _safe_stdout_print(text)
             return
     _safe_stdout_print(json.dumps(payload, ensure_ascii=ensure_ascii))
+
+
+def _print_background_warmup_summary(summary: dict[str, Any]) -> None:
+    """Print the background warmup summary.
+
+    JSON mode keeps the "[mtplx] background warmup {json}" line byte for
+    byte. Pretty mode prints one dim line instead.
+    """
+    if _log_render.pretty_enabled():
+        _safe_stdout_print(
+            _log_render.render_background_warmup(
+                summary, color=_log_render.color_enabled()
+            )
+        )
+        return
+    _safe_stdout_print(
+        "[mtplx] background warmup " + json.dumps(summary, ensure_ascii=False)
+    )
 
 
 def _tool_call_strict_startup_line(tokenizer: Any) -> str | None:
@@ -2417,6 +2437,34 @@ def _constraint_log_fields(
     )
     fields["constraint_completed"] = stats.get("constraint_completed")
     return fields
+
+
+def _has_tools_log_field(request_observability: Any) -> dict[str, Any]:
+    """``{"has_tools": bool}`` for the mtplx_openai_generation log line.
+
+    Empty when the observability dict does not know (warmup, internal
+    calls), so those lines keep their keys. Pretty logs use it to hold the
+    finish word of a tool turn until the tool line.
+    """
+    observability = (
+        request_observability if isinstance(request_observability, dict) else {}
+    )
+    if "request_has_tools" not in observability:
+        return {}
+    return {"has_tools": bool(observability.get("request_has_tools"))}
+
+
+def _tool_event_finish_reason(generated_finish: Any, calls: int) -> str | None:
+    """The final finish_reason of a tool turn, for the mtplx_tool_calls log.
+
+    The tool event prints before the response rewrites the finish, so this
+    mirrors that rewrite: "tool_calls" when calls parsed, but "length" stays
+    (#196/#197).
+    """
+    finish = str(generated_finish or "") or None
+    if calls > 0 and finish != "length":
+        return "tool_calls"
+    return finish
 
 
 def _tool_call_names(tool_calls: Any) -> list[str]:
@@ -32520,6 +32568,7 @@ def _finalize_batched_ar_generation(
                 "seed": stats.get("server_seed"),
                 "mtp_disabled_reason": stats.get("mtp_disabled_reason"),
                 **_constraint_log_fields(stats, request_observability),
+                **_has_tools_log_field(request_observability),
                 "text_preview": str(generated.get("text") or "")[:120],
             }
         )
@@ -32721,6 +32770,7 @@ def _finalize_mtp_batch_generation(
                 "seed": stats.get("server_seed"),
                 "mtp_batch_real_width": stats.get("mtp_batch_real_width"),
                 **_constraint_log_fields(stats, request_observability),
+                **_has_tools_log_field(request_observability),
                 "text_preview": str(generated.get("text") or "")[:120],
             }
         )
@@ -35309,6 +35359,7 @@ def _run_generation(
                 "attempts": last["stats"].get("server_attempts"),
                 "blank_retries": last["stats"].get("server_blank_retries"),
                 **_constraint_log_fields(last["stats"], request_observability),
+                **_has_tools_log_field(request_observability),
                 "text_preview": str(last["text"])[:120],
             }
         )
@@ -35693,30 +35744,26 @@ class _BackgroundWarmup:
         self._publish()
         snapshot = self.snapshot()
         try:
-            _safe_stdout_print(
-                "[mtplx] background warmup "
-                + json.dumps(
-                    {
-                        "state": snapshot["state"],
-                        "elapsed_s": snapshot["elapsed_s"],
-                        "resubmits": snapshot["resubmits"],
-                        "steps": [
-                            {
-                                key: step.get(key)
-                                for key in (
-                                    "kind",
-                                    "context",
-                                    "state",
-                                    "elapsed_s",
-                                    "tok_s",
-                                )
-                                if key in step
-                            }
-                            for step in snapshot["steps"]
-                        ],
-                    },
-                    ensure_ascii=False,
-                )
+            _print_background_warmup_summary(
+                {
+                    "state": snapshot["state"],
+                    "elapsed_s": snapshot["elapsed_s"],
+                    "resubmits": snapshot["resubmits"],
+                    "steps": [
+                        {
+                            key: step.get(key)
+                            for key in (
+                                "kind",
+                                "context",
+                                "state",
+                                "elapsed_s",
+                                "tok_s",
+                            )
+                            if key in step
+                        }
+                        for step in snapshot["steps"]
+                    ],
+                }
             )
         except BaseException:
             pass
@@ -42081,6 +42128,7 @@ def create_app(state: ServerState) -> FastAPI:
             request_depth=request_depth,
         )
         request_observability["request_received_monotonic_s"] = request_received_monotonic_s
+        request_observability["request_has_tools"] = bool(tools_active)
         if constraint_spec is not None:
             request_observability["constrained_decoding"] = constraint_spec.source_type
             if constraint_spec.tool_call_format is not None:
@@ -45334,6 +45382,12 @@ def create_app(state: ServerState) -> FastAPI:
                                     tool_event["names"] = _tool_call_names(
                                         assistant_tool_calls
                                     )
+                                    tool_event["finish_reason"] = (
+                                        _tool_event_finish_reason(
+                                            generated.get("finish_reason"),
+                                            tool_event["calls"],
+                                        )
+                                    )
                                     _emit_request_event(tool_event)
                                 stats["raw_tool_markup_suppressed"] = bool(
                                     extraction.raw_tool_markup_suppressed
@@ -46350,6 +46404,9 @@ def create_app(state: ServerState) -> FastAPI:
                 tool_event = _tool_calls_log_line(extraction, request_observability)
                 tool_event["calls"] = len(tool_calls or [])
                 tool_event["names"] = _tool_call_names(tool_calls)
+                tool_event["finish_reason"] = _tool_event_finish_reason(
+                    generated.get("finish_reason"), tool_event["calls"]
+                )
                 _emit_request_event(tool_event)
         else:
             tool_calls = None

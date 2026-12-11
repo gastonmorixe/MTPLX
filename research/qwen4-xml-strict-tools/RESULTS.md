@@ -439,3 +439,65 @@ uvx ruff check --select F mtplx/server/openai.py -> All checks passed!
 
 A live-server check of the pretty format is still open. This phase did not
 start a server. The running server keeps the old code until it restarts.
+
+## Phase 6 (log polish)
+
+Pretty mode only. JSON lines keep their bytes, plus two new keys (below).
+
+1. No-call tool turns: the `mtplx_tool_calls` event with `calls == 0` and a
+   no-tool status (`no_tool`, `none`, `no_tool_calls`, empty) prints nothing.
+   `render_event` returns `""` and `_emit_request_event` skips it. The real
+   statuses in `omlx_bridge/tool_calling.py` are `parsed`, `no_tool` and
+   `malformed_as_content`, and the streaming lane writes `success`. Any
+   other status on a no-call turn is a failed parse and stays visible, in
+   red, for example `→ stop no call · qwen3_coder · malformed_as_content`.
+2. Repeated names collapse in first-seen order: `WebSearch ×8`,
+   `Fetch, WebSearch ×4`. When the line is too wide, the renderer first
+   drops trailing names into `+N more`, then cuts only the final segment.
+   A name is never cut in the middle. `streaming_translator` shows as
+   `streaming`.
+3. Finish word on tool turns. New key `has_tools` (bool) on
+   `mtplx_openai_generation` in the ar_batch, mtp_batch and solo lanes, from
+   `request_observability["request_has_tools"] = bool(tools_active)` at the
+   chat call site. The error lane has no request observability and gets no
+   key. New key `finish_reason` on `mtplx_tool_calls`: `tool_calls` when
+   calls parsed, `length` stays `length` (#196/#197), else the generated
+   finish. Pretty mode drops `stop` from the first line when `has_tools` is
+   true, and the tool line starts with the final finish:
+   `→ tool_calls WebSearch ×8 · streaming · success · strict qwen_xml`.
+   `length` and `error` always show on the first line. Known gap: a tools
+   turn with no call shows no finish word at all, because its tool line is
+   hidden.
+4. `[mtplx] background warmup {json}` goes through
+   `_print_background_warmup_summary`. Pretty mode prints one dim line with
+   a blank line before:
+   `· warmup done 4.3 s · ladder 512 48.3 tok/s · 2560 72.9 tok/s · 1 skipped`.
+   A state other than `done` is yellow.
+5. The replay receipt moved to `graphbank._print_fixed_m4_install_receipt`.
+   Pretty mode prints only the first install, as
+   `· qwen4 verify replay installed (staged_sidecar, host_ledger, kv_gather=stock)`.
+   Other formats keep the bracketed line and the cap of 3. The import of
+   `log_render` is lazy. `log_render` imports nothing from `mtplx` and
+   `mtplx/server/__init__.py` imports nothing, so there is no cycle.
+
+Preview: `/tmp/q4log/preview.py` renders the live example events to
+`/tmp/q4log/preview.txt` and `/tmp/q4log/preview.ansi`.
+
+Validation:
+
+```
+target set (test_log_render.py ... test_chat_turn_segments.py) -> 292 passed, 5 skipped
+  (baseline 260 passed, 5 skipped, 32 new tests)
+test_qwen4_fixed_m4_copy_windows.py test_background_warmup.py
+test_fixed_m4_dispatch_guard.py test_demotions_graphbank_sites.py -> 53 passed
+test_graphbank_compiled_verify.py test_canon_policy_smalls.py
+test_stream_error_receipt.py -> 123 passed
+test_blank_retry_greedy.py test_first_token_logprobs_api.py
+test_dashboard_endpoints.py test_server_openai.py
+test_cold_tier_reconcile.py -> 593 passed, 2 skipped
+uv run --no-sync python -c "import mtplx.server.openai, mtplx.graphbank" -> ok
+uvx --offline ruff check log_render.py and the two test files -> All checks passed!
+uvx --offline ruff check --select F openai.py graphbank.py -> All checks passed!
+```
+
+The running server keeps the old code until it restarts. No live check yet.
