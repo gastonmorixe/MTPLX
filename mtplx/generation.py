@@ -170,6 +170,7 @@ from .qsa_mtp_precompute import (
     qsa_mtp_precompute_enabled,
 )
 from .runtime import MTPLXRuntime
+from . import probe_draft_log as _probe_draft_log
 from .sampling import (
     non_finite_logits_error,
     SamplerConfig,
@@ -19070,6 +19071,11 @@ def generate_mtpk(
     events: list[dict] = []
     record_events = not _env_truthy("MTPLX_DROP_EVENTS")
     append_event = events.append if record_events else (lambda _event: None)
+    # Probe (MTPLX_PROBE_DRAFT_LOG, default unset): per-round draft log for
+    # the M4 stop-rule replay. None when unset, so every hook is one check.
+    _probe_log = _probe_draft_log.open_from_env(
+        temperature=float(sampler.temperature), prompt_len=len(prompt_ids)
+    )
     accepted = rejected = drafted = 0
     bonus_tokens = correction_tokens = verify_calls = 0
     stop_origin: str | None = None
@@ -19571,6 +19577,8 @@ def generate_mtpk(
         """Single choke point for round completion: preserves append_event
         semantics and emits the per-round route census when the tape is on."""
         append_event(event)
+        if _probe_log is not None:
+            _probe_log.flush(event)
         if not route_tape.enabled:
             return
         nonlocal _rt_prev, _rt_fixed_m4, _rt_traces
@@ -26019,6 +26027,32 @@ def generate_mtpk(
                 event,
                 "verify_target_distribution_lazy_accept",
                 lazy_target_distribution_time,
+            )
+
+        if _probe_log is not None:
+            # Probe hook (host pulls only here, only when the env var is set).
+            _probe_drafts = [int(t) for t in draft_tokens if t is not None]
+            _probe_fields = _probe_draft_log.collect_mtp_round(
+                draft_tokens=_probe_drafts,
+                draft_probs=draft_probs,
+                draft_confidences=draft_confidences,
+                draft_events=event.get("drafts"),
+                temperature=float(sampler.temperature),
+                target_distribution_batch=target_distribution_batch,
+                target_row_dist=lambda _i: _distribution_from_mlx_logits(
+                    accept_logits[0, _i, :], sampler
+                ),
+                target_row_argmax=lambda _i: int(
+                    mx.argmax(accept_logits[0, _i, :], axis=-1).item()
+                ),
+            )
+            _probe_log.stage(
+                mode="mtp",
+                temperature=float(sampler.temperature),
+                ctx_pos=len(prompt_ids) + len(tokens),
+                draft_tokens=_probe_drafts,
+                n_accepted=int(accepted_count),
+                **_probe_fields,
             )
 
         event["accepted_depths"] = accepted_count
