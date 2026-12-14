@@ -263,6 +263,9 @@ def r09_read(x, wn, pack, hc: int, hidden: int, lowrank: int, pending=None, tg: 
 
     Returns (mixed [hidden], inject [hc], written [K]).
     """
+    from mtplx.kernels.hc_prefill import capped_high_register_tg
+
+    tg = capped_high_register_tg(tg)
     xw, nx = r09_norm(x, wn, hc, hidden, pending, tg)
     mix, inject = r09_down(nx, pack, hc, hidden, lowrank, x.dtype, tg)
     mixed = r09_up(nx, mix, pack, hc, hidden, lowrank, x.dtype, tg)
@@ -373,6 +376,10 @@ def r09_norm2(xw, wn, ps, hc: int, hidden: int):
 def r09_read2(x, wn, pack, hc: int, hidden: int, lowrank: int, pending=None,
               tg_down: int = 64, tg_up: int = 256):
     """Width-1 read, v2. Returns (mixed [hidden], inject [hc], written [K])."""
+    from mtplx.kernels.hc_prefill import capped_high_register_tg
+
+    tg_down = capped_high_register_tg(tg_down)
+    tg_up = capped_high_register_tg(tg_up)
     if hidden % 256:
         raise ValueError("r09 v2 needs hidden % 256 == 0")
     xw, ps = r09_part(x, hc, hidden, pending)

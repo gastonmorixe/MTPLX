@@ -302,6 +302,10 @@ def r10_read_rows(x, wn, pack, hc: int, hidden: int, lowrank: int, pending=None,
 
     Returns (mixed [rows, hidden], inject [rows, hc], written [rows, K]).
     """
+    from mtplx.kernels.hc_prefill import capped_high_register_tg
+
+    tg_down = capped_high_register_tg(tg_down)
+    tg_up = capped_high_register_tg(tg_up)
     if hidden % 256:
         raise ValueError("r10 needs hidden % 256 == 0")
     rows = int(x.shape[0])
@@ -524,6 +528,10 @@ def r10_up_vec(nx, mix, pack, rows: int, hc: int, hidden: int, lowrank: int, dty
 def r10_read_vec(x, wn, pack, hc: int, hidden: int, lowrank: int, pending=None,
                  tg_down: int = 64, tg_up: int = 256):
     """x [rows, K] with 2 <= rows <= 4. Returns (mixed [rows, hidden], inject [rows, hc], written)."""
+    from mtplx.kernels.hc_prefill import capped_high_register_tg
+
+    tg_down = capped_high_register_tg(tg_down)
+    tg_up = capped_high_register_tg(tg_up)
     if hidden % 256:
         raise ValueError("r10 needs hidden % 256 == 0")
     rows = int(x.shape[0])

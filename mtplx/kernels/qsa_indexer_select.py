@@ -205,6 +205,20 @@ def _validate(
     return rows, heads, head_dim, backing_blocks, topk, width
 
 
+def selector_width_fits_device(topk: int) -> bool:
+    """Whether the network selector (one threadgroup of WIDTH lanes) fits this GPU.
+
+    Issue #758 port. WIDTH is next_pow2(max(256, K)), so K=512 launches 512
+    threads. Apple7 and Apple8 (M1 and M2) can reject that at eval_gpu, so the
+    caller must use the eager selector there. M3 and newer are not changed.
+    """
+
+    from mtplx.kernels.hc_prefill import device_high_register_threadgroup_cap
+
+    width = _next_power_of_two(max(256, int(topk)))
+    return width <= int(device_high_register_threadgroup_cap())
+
+
 _HEADER = r"""
 #include <metal_stdlib>
 using namespace metal;

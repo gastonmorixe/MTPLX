@@ -268,3 +268,66 @@ def hc_prefill_read(owner, hyper_input):
         return mixed_input
     inject = 2.0 * mx.sigmoid(owner.block_inject_weight(normed) / owner.hc_count)
     return mixed_input, hyper_input, inject
+
+
+# Issue #758 port (upstream MTPLX v3.0.1, 3657ab9c). Apple7 and Apple8 GPUs
+# (M1 and M2, gpu_gen < 15) can compile radix, sort or fused Metal kernels with
+# maxTotalThreadsPerThreadgroup 448 or lower. A 512 thread launch then fails at
+# eval_gpu. High-register kernels must use at most 256 threads there. M3 and
+# newer (gpu_gen >= 15) keep the 1024 ceiling.
+_TG_CAP_CACHE: tuple[object, int] | None = None
+
+
+def _clear_device_threadgroup_cap_cache() -> None:
+    global _TG_CAP_CACHE
+    _TG_CAP_CACHE = None
+
+
+def device_threadgroup_cap() -> int:
+    """Safe threadgroup ceiling: 512 on M1/M2, unknown or fallback, 1024 on M3+."""
+
+    global _TG_CAP_CACHE
+    try:
+        import re
+
+        from mtplx import nax_detect
+
+        if nax_detect.gpu_family_fallback_forced():
+            return 512
+        arch_fn = nax_detect.gpu_architecture
+        cached = _TG_CAP_CACHE
+        if cached is not None and cached[0] is arch_fn:
+            return cached[1]
+        arch = (arch_fn() or "").strip().lower()
+        match = re.search(r"g(\d+)", arch) or re.search(r"(\d{2})[pgsd]?$", arch)
+        gpu_gen = int(match.group(1)) if match is not None else 0
+        cap = 1024 if gpu_gen >= 15 else 512
+        _TG_CAP_CACHE = (arch_fn, cap)
+        return cap
+    except Exception:
+        return 512
+
+
+device_threadgroup_cap.cache_clear = _clear_device_threadgroup_cap_cache  # type: ignore[attr-defined]
+
+
+def device_high_register_threadgroup_cap() -> int:
+    """Threadgroup ceiling for high-register or high-TG-SRAM kernels.
+
+    256 on Apple7/Apple8 (M1/M2), unknown GPUs and the fallback switch, 1024 on
+    M3 and newer. Same contract as upstream issue #758.
+    """
+
+    return 1024 if device_threadgroup_cap() >= 1024 else 256
+
+
+def capped_high_register_tg(tg: int) -> int:
+    """Clamp a requested threadgroup size to the high-register cap.
+
+    The result is a multiple of 32 and at least 32. A request at or below the
+    cap is returned unchanged when it is already a multiple of 32.
+    """
+
+    cap = int(device_high_register_threadgroup_cap())
+    value = min(int(tg), cap)
+    return max(32, (value // 32) * 32)

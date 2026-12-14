@@ -4108,6 +4108,11 @@ class QSAIndexer(nn.Module):
             return False
         if not (1 <= self.block_topk <= 512) or self.ratio <= 0:
             return False
+        from mtplx.kernels.qsa_indexer_select import selector_width_fits_device
+
+        # Issue #758: no 512 thread selector launch on M1/M2.
+        if not selector_width_fits_device(self.block_topk):
+            return False
         if q.dtype == mx.float32 or pooled.dtype == mx.float32:
             from mtplx.kernels.qsa_indexer_select import (
                 qsa_indexer_select_nax_available,
@@ -4133,7 +4138,12 @@ class QSAIndexer(nn.Module):
             return False
         if int(pooled.shape[1]) <= 0 or int(pooled.shape[2]) != int(q.shape[3]):
             return False
-        return 1 <= self.block_topk <= 512 and self.ratio > 0
+        if not (1 <= self.block_topk <= 512 and self.ratio > 0):
+            return False
+        from mtplx.kernels.qsa_indexer_select import selector_width_fits_device
+
+        # Issue #758: no 512 thread selector launch on M1/M2.
+        return selector_width_fits_device(self.block_topk)
 
     def _fused_query_chunk_rows(self, rows: int, backing_blocks: int) -> int:
         scratch_per_row = max(1, int(backing_blocks)) * 4
