@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import logging
 import os
 import re
 import shlex
@@ -32,6 +33,8 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 # The floor the [server] extra declares in pyproject.toml (raised for #547).
 LLGUIDANCE_REQUIREMENT = "llguidance>=1.8"
@@ -434,9 +437,15 @@ def tool_call_constraint_spec(
     functions = _function_tools(tools)
     if not functions:
         return None
-    if tool_choice is not None and tool_choice != "auto":
+    if tool_choice is None or tool_choice == "auto":
+        normalized_choice = "auto"
+        require_call = False
+    elif tool_choice == "required":
+        normalized_choice = "required"
+        require_call = True
+    else:
         raise ResponseFormatError(
-            "strict tool calls support tool_choice 'auto' or 'none' only; "
+            "strict tool calls support tool_choice 'auto', 'required', or 'none' only; "
             f"got {tool_choice!r}"
         )
     if not LLGUIDANCE_AVAILABLE:
@@ -460,6 +469,7 @@ def tool_call_constraint_spec(
     cache_key = "structtool:" + json.dumps(
         {
             "functions": [[name, schema] for name, schema in functions],
+            "tool_choice": normalized_choice,
             "think": include_think,
             "format": call_format,
             "pmax": _think_prelude_max_chars() if include_think else 0,
@@ -478,9 +488,13 @@ def tool_call_constraint_spec(
                 tool_call_format=call_format,
             )
     if call_format == TOOL_CALL_FORMAT_QWEN_XML:
-        grammar = _tool_call_xml_lark_grammar(functions, include_think=include_think)
+        grammar = _tool_call_xml_lark_grammar(
+            functions, include_think=include_think, require_call=require_call
+        )
     else:
-        grammar = _tool_call_lark_grammar(functions, include_think=include_think)
+        grammar = _tool_call_lark_grammar(
+            functions, include_think=include_think, require_call=require_call
+        )
     err = _llg.LLMatcher.validate_grammar(grammar)
     if err:
         raise ResponseFormatError(f"unsupported tool schema: {err}")
@@ -567,6 +581,7 @@ def _tool_call_lark_grammar(
     functions: list[tuple[str, dict[str, Any]]],
     *,
     include_think: bool,
+    require_call: bool = False,
 ) -> str:
     """Free text + forced tool-call envelopes as a lark grammar.
 
@@ -575,18 +590,15 @@ def _tool_call_lark_grammar(
     reference — inside a quoted string it would match bytes the special
     token never produces.
     """
-    alternatives = []
+    call_alternatives = []
     for name, schema in functions:
         name_inner = json.dumps(name)[1:-1]
         head = f'\n{{"name": "{name_inner}", "arguments": '
-        alternatives.append(
+        call_alternatives.append(
             f"TAG_TEXT <tool_call> {_lark_string(head)} %json "
             f"{_grammar_schema_json(schema)} {_lark_string('}')} "
             f"{_lark_string(chr(10))} </tool_call>"
         )
-    if include_think:
-        alternatives.append("TAG_TEXT <think> TAG_TEXT </think>")
-    seg = "seg: " + "\n   | ".join(alternatives)
     # The optional prelude closes a thinking block the chat template opened
     # inside the generation prompt (Qwen renders `<|im_start|>assistant\n
     # <think>\n`, so generation begins mid-think and must be allowed out).
@@ -594,7 +606,23 @@ def _tool_call_lark_grammar(
     prelude_terminal = (
         _prelude_terminal(_think_prelude_max_chars()) if include_think else ""
     )
-    start = "start: prelude? (seg)* tail\n" if include_think else "start: (seg)* tail\n"
+    if require_call:
+        call_seg = "call_seg: " + "\n        | ".join(call_alternatives) + "\n"
+        if include_think:
+            think_seg = "think_seg: TAG_TEXT <think> TAG_TEXT </think>\n"
+            seg = "seg: call_seg | think_seg\n"
+            start = "start: prelude? (think_seg)* call_seg (seg)* tail\n"
+        else:
+            think_seg = ""
+            seg = "seg: call_seg\n"
+            start = "start: call_seg (seg)* tail\n"
+        seg_block = f"{call_seg}{think_seg}{seg}"
+    else:
+        alternatives = list(call_alternatives)
+        if include_think:
+            alternatives.append("TAG_TEXT <think> TAG_TEXT </think>")
+        seg_block = "seg: " + "\n   | ".join(alternatives) + "\n"
+        start = "start: prelude? (seg)* tail\n" if include_think else "start: (seg)* tail\n"
     return (
         "%llguidance {}\n"
         f"{start}"
@@ -602,7 +630,7 @@ def _tool_call_lark_grammar(
         "tail: TAG_TEXT\n"
         "TAG_TEXT: /(.|\\n)*/\n"
         f"{prelude_terminal}"
-        f"{seg}\n"
+        f"{seg_block}"
     )
 
 
@@ -854,6 +882,7 @@ def _tool_call_xml_lark_grammar(
     functions: list[tuple[str, dict[str, Any]]],
     *,
     include_think: bool,
+    require_call: bool = False,
 ) -> str:
     """Free text + forced Qwen3-Coder XML tool calls as a lark grammar.
 
@@ -868,7 +897,7 @@ def _tool_call_xml_lark_grammar(
     no ``additionalProperties: false`` therefore takes any parameters.
     """
     rules: list[str] = []
-    alternatives = []
+    call_alternatives = []
     for index, (name, schema) in enumerate(functions):
         _xml_check_name("tool name", name)
         if not isinstance(schema.get("x-guidance", {}), dict):
@@ -897,15 +926,28 @@ def _tool_call_xml_lark_grammar(
             parts.append(f"c{index}_x*")
         parts.append(_lark_string("</function>\n"))
         rules.append(f"c{index}: " + " ".join(parts))
-        alternatives.append(f"TAG_TEXT <tool_call> c{index} </tool_call>")
-    if include_think:
-        alternatives.append("TAG_TEXT <think> TAG_TEXT </think>")
-    seg = "seg: " + "\n   | ".join(alternatives)
+        call_alternatives.append(f"TAG_TEXT <tool_call> c{index} </tool_call>")
     prelude = "prelude: PRELUDE_TEXT </think>\n" if include_think else ""
     prelude_terminal = (
         _prelude_terminal(_think_prelude_max_chars()) if include_think else ""
     )
-    start = "start: prelude? (seg)* tail\n" if include_think else "start: (seg)* tail\n"
+    if require_call:
+        call_seg = "call_seg: " + "\n        | ".join(call_alternatives) + "\n"
+        if include_think:
+            think_seg = "think_seg: TAG_TEXT <think> TAG_TEXT </think>\n"
+            seg = "seg: call_seg | think_seg\n"
+            start = "start: prelude? (think_seg)* call_seg (seg)* tail\n"
+        else:
+            think_seg = ""
+            seg = "seg: call_seg\n"
+            start = "start: call_seg (seg)* tail\n"
+        seg_block = f"{call_seg}{think_seg}{seg}"
+    else:
+        alternatives = list(call_alternatives)
+        if include_think:
+            alternatives.append("TAG_TEXT <think> TAG_TEXT </think>")
+        seg_block = "seg: " + "\n   | ".join(alternatives) + "\n"
+        start = "start: prelude? (seg)* tail\n" if include_think else "start: (seg)* tail\n"
     return (
         "%llguidance {}\n"
         f"{start}"
@@ -915,7 +957,7 @@ def _tool_call_xml_lark_grammar(
         f"{prelude_terminal}"
         f"{_XML_STRVAL_TERMINAL}"
         f"{_XML_KEY_TERMINAL}"
-        f"{seg}\n"
+        f"{seg_block}"
         + "".join(rule + "\n" for rule in rules)
     )
 
@@ -927,6 +969,37 @@ def _single_token_id(tokenizer: Any, text: str) -> int | None:
     except Exception:
         return None
     return int(ids[0]) if len(ids) == 1 else None
+
+
+# llguidance's built-in LLParserLimits.max_lexer_states is 250,000, which long
+# thinking preludes before a JSON schema cross at ~53,700 characters, stopping
+# constrained decoding silently (#716). Lexer states allocate lazily as prefixes
+# are visited, so raising the shipping default costs zero memory on normal
+# generations while unblocking long reasoning preludes and large tool schemas.
+_DEFAULT_MAX_LEXER_STATES = 2_000_000
+
+
+def _max_lexer_states() -> int:
+    """Configured llguidance lexer-state cap (``MTPLX_MAX_LEXER_STATES``).
+
+    Unset, empty, non-positive, or non-integer values keep the shipping
+    default (``_DEFAULT_MAX_LEXER_STATES``); a positive integer overrides it.
+    """
+    raw = (os.environ.get("MTPLX_MAX_LEXER_STATES") or "").strip()
+    if not raw:
+        return _DEFAULT_MAX_LEXER_STATES
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_MAX_LEXER_STATES
+    return value if value > 0 else _DEFAULT_MAX_LEXER_STATES
+
+
+def _llguidance_parser_limits() -> Any | None:
+    """llguidance parser limits carrying the configured ``max_lexer_states``."""
+    if _llg is None or not hasattr(_llg, "LLParserLimits"):
+        return None
+    return _llg.LLParserLimits(max_lexer_states=_max_lexer_states())
 
 
 class GrammarConstraint:
@@ -943,12 +1016,43 @@ class GrammarConstraint:
         self._tokenizer = tokenizer
         self._matcher: Any | None = None
         self._bitmask: Any | None = None
+        self._max_lexer_states: int | None = None
+        self._logged_error = False
         self.masked_steps = 0
         self.mask_time_s = 0.0
 
+    def _check_matcher_error(self) -> None:
+        if self._logged_error or self._matcher is None:
+            return
+        err = self._matcher.get_error()
+        if not err:
+            return
+        self._logged_error = True
+        text = str(err)
+        headline = text.splitlines()[0] if text else text
+        if "too many states" in text or "LexerTooComplex" in text:
+            _log.warning(
+                "constrained decoding stopped after hitting llguidance "
+                "max_lexer_states=%s (%s); raise MTPLX_MAX_LEXER_STATES to "
+                "allow longer preludes or larger grammars",
+                self._max_lexer_states,
+                headline,
+            )
+        else:
+            _log.warning(
+                "constrained decoding matcher stopped with error: %s",
+                headline,
+            )
+
     def _bind(self, n_vocab: int) -> None:
         ll_tokenizer = _cached_ll_tokenizer(self._tokenizer, n_vocab)
-        matcher = _llg.LLMatcher(ll_tokenizer, self._grammar)
+        self._max_lexer_states = _max_lexer_states()
+        limits = _llguidance_parser_limits()
+        matcher = (
+            _llg.LLMatcher(ll_tokenizer, self._grammar, limits=limits)
+            if limits is not None
+            else _llg.LLMatcher(ll_tokenizer, self._grammar)
+        )
         err = matcher.get_error()
         if err:
             raise ResponseFormatError(f"response_format grammar rejected: {err}")
@@ -969,6 +1073,7 @@ class GrammarConstraint:
         if self._matcher is None:
             self._bind(int(row.shape[-1]))
         if self._matcher.is_stopped():
+            self._check_matcher_error()
             return row
         prefix = [int(t) for t in prefix]
         if prefix and self._matcher.validate_tokens(prefix) != len(prefix):

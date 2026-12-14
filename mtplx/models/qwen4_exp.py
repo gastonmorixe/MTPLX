@@ -2776,22 +2776,38 @@ def _fused_hc_v3_enabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+@lru_cache(maxsize=1)
+def _is_apple_m1_or_m2() -> bool:
+    """CPU-safe check for Apple M1/M2 chips via sysctl (zero GPU allocation)."""
+    from mtplx.hardware import chip_generation_number, detect_apple_silicon
+
+    info = detect_apple_silicon()
+    return chip_generation_number(info.get("chip")) in {1, 2}
+
+
+def _env_flag_default_m1_m2(name: str) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return _is_apple_m1_or_m2()
+    lowered = raw.strip().lower()
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    return lowered in {"1", "true", "yes", "on"}
+
+
 def _r09_hc_enabled() -> bool:
-    # R09 experiment (default off): see mtplx/kernels/r09_hc.py.
-    raw = (os.environ.get("MTPLX_R09_HC") or "0").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    # R09 experiment (default on for Apple M1/M2, off elsewhere): see mtplx/kernels/r09_hc.py.
+    return _env_flag_default_m1_m2("MTPLX_R09_HC")
 
 
 def _r10_verify_enabled() -> bool:
-    # R10 experiment (default off): see mtplx/kernels/r10_hc_rows.py.
-    raw = (os.environ.get("MTPLX_R10_VERIFY") or "0").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    # R10 experiment (default on for Apple M1/M2, off elsewhere): see mtplx/kernels/r10_hc_rows.py.
+    return _env_flag_default_m1_m2("MTPLX_R10_VERIFY")
 
 
 def _r05_attn_split_enabled() -> bool:
-    # R05 experiment (default off): see Qwen4ExpTextModel._r05_decode_layers.
-    raw = (os.environ.get("MTPLX_R05_ATTN_SPLIT") or "0").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    # R05 experiment (default on for Apple M1/M2, off elsewhere): see Qwen4ExpTextModel._r05_decode_layers.
+    return _env_flag_default_m1_m2("MTPLX_R05_ATTN_SPLIT")
 
 
 def _fused_moe_decode_enabled() -> bool:
