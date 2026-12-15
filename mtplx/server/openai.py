@@ -72,6 +72,7 @@ from fastapi.responses import (
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr
 
 from mtplx import progress_heartbeat
+from mtplx.engine import clpc as _clpc
 from mtplx.a3b_mtp_batch import (
     A3B_MTP_BATCH_MAX_CONTEXT_TOKENS,
     A3BMTPBatchCapacityError,
@@ -21156,6 +21157,13 @@ def _capture_request_telemetry_baseline(
             stage_start = _compute_stage_native_metrics(native_health, stats=None)
     except Exception:
         stage_start = None
+    # F3: process clpc counters at request start (no native call when off).
+    clpc_start: dict[str, int] | None = None
+    if _clpc.ENABLED:
+        try:
+            clpc_start = _clpc.counters()
+        except Exception:
+            clpc_start = None
     with _ACTIVE_REQUEST_TELEMETRY_LOCK:
         if len(_ACTIVE_REQUEST_TELEMETRY_BASELINES) >= _MAX_ACTIVE_TELEMETRY_BASELINES:
             oldest = next(iter(_ACTIVE_REQUEST_TELEMETRY_BASELINES), None)
@@ -21165,6 +21173,7 @@ def _capture_request_telemetry_baseline(
             "energy_source": energy_source,
             "energy_start_j": energy_start_j,
             "stage_start": stage_start,
+            "clpc_start": clpc_start,
         }
 
 
@@ -21358,6 +21367,35 @@ def _stamp_splice_telemetry(record: dict[str, Any]) -> None:
         record.setdefault("splice_stopped_reason", None)
 
 
+_CLPC_COUNTER_KEYS = ("clpc_joins", "interval_starts", "interval_misses")
+
+
+def _stamp_clpc_delta(record: dict[str, Any], baseline: dict[str, Any] | None) -> None:
+    """F3: per-request delta of the process clpc counters (best-effort).
+
+    Off: ``clpc_enabled: false`` and zeros, with no native call. On with no
+    baseline for this request: ``"unknown"``, never the process total.
+    """
+    if not _clpc.ENABLED:
+        record["clpc_enabled"] = False
+        for key in _CLPC_COUNTER_KEYS:
+            record[key] = 0
+        return
+    record["clpc_enabled"] = True
+    start = baseline.get("clpc_start") if isinstance(baseline, dict) else None
+    now: dict[str, int] | None = None
+    if isinstance(start, dict):
+        try:
+            now = _clpc.counters()
+        except Exception:
+            now = None
+    for key in _CLPC_COUNTER_KEYS:
+        if isinstance(start, dict) and isinstance(now, dict) and key in start and key in now:
+            record[key] = int(now[key]) - int(start[key])
+        else:
+            record[key] = "unknown"
+
+
 def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> bool:
     """Single sink for per-request telemetry records.
 
@@ -21496,7 +21534,8 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     _stamp_prefix_reuse_metrics(state, record)
     _stamp_splice_telemetry(record)
     _record_session_native_totals(state, record)
-    _pop_request_telemetry_baseline(record.get("request_id"))
+    _telemetry_baseline = _pop_request_telemetry_baseline(record.get("request_id"))
+    _stamp_clpc_delta(record, _telemetry_baseline)
     # The speed and quality dial this row was served at (mtplx/precision.py).
     for key, value in (getattr(state, "precision_fields", None) or {}).items():
         record.setdefault(key, value)

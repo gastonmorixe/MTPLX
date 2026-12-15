@@ -16,6 +16,7 @@ import sys
 from collections import Counter, deque
 
 from . import progress_heartbeat
+from .engine import clpc
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from threading import Condition, Event, Thread, get_ident, local
@@ -1337,25 +1338,35 @@ class ModelWorkScheduler:
     def _run_loop(self) -> None:
         self._owner_thread_id = get_ident()
         self.owner_qos = _pin_owner_thread_qos()
+        # F3 (opt-in): only the main model scheduler binds; the first bind wins.
+        if clpc.ENABLED and self.name == "mtplx-model":
+            clpc.bind_owner_thread()
         _OWNER_SCHEDULER.scheduler = self
         try:
             while True:
-                item = self._take_next()
-                if item is None:
-                    return
-                if item is _KEEPALIVE:
-                    self._run_keepalive()
-                    continue
-                if item is _OWNER_IDLE:
-                    self._run_owner_idle()
-                    continue
-                self._execute_item(item)
-                # Release the finished item before looping: _take_next can
-                # park this frame indefinitely, and a bound local would pin
-                # the completed closure (persistence items can reference
-                # GB-scale snapshot views) across the entire idle period.
-                del item
+                try:
+                    item = self._take_next()
+                    if item is None:
+                        return
+                    if item is _KEEPALIVE:
+                        self._run_keepalive()
+                        continue
+                    if item is _OWNER_IDLE:
+                        self._run_owner_idle()
+                        continue
+                    self._execute_item(item)
+                    # Release the finished item before looping: _take_next can
+                    # park this frame indefinitely, and a bound local would pin
+                    # the completed closure (persistence items can reference
+                    # GB-scale snapshot views) across the entire idle period.
+                    del item
+                finally:
+                    # F3: every turn ends unjoined (idempotent, owner thread only).
+                    if clpc.ENABLED:
+                        clpc.leave()
         finally:
+            if clpc.ENABLED:
+                clpc.leave()
             if getattr(_OWNER_SCHEDULER, "scheduler", None) is self:
                 _OWNER_SCHEDULER.scheduler = None
 

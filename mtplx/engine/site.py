@@ -1826,8 +1826,12 @@ class ReplaySite:
         settle_copies: bool = False,
         program_limit: int | None = None,
         program_bytes: int | None = None,
+        clpc_track: bool = False,
     ) -> None:
         self.name = str(name)
+        # F3 (opt-in, MTPLX_CLPC_WORKGROUP=1): the qwen4.verify site asks the
+        # executor to bracket its encode with one workgroup interval.
+        self._clpc_track = bool(clpc_track)
         self._program_limit_override = (
             max(1, int(program_limit)) if program_limit is not None else None
         )
@@ -3021,14 +3025,19 @@ class ReplaySite:
         # slices and served when it finishes late; only at the hard limit or
         # on a stopped request is it given up.
         run = getattr(engine, "run_patient", None)
+        # F3: given only when on, so an engine stand-in without the keyword
+        # is not refused with run_error while the flag is off.
+        clpc = {"clpc_track": True} if self._clpc_track else {}
         try:
             if run is not None:
                 outputs, illegal = run(
                     entry.program, inputs, extra_refs=extra_refs,
-                    slice_ms=2000, limit_ms=30_000, should_stop=should_stop,
+                    slice_ms=2000, limit_ms=30_000, should_stop=should_stop, **clpc,
                 )
             else:
-                outputs, illegal = engine.try_run(entry.program, inputs, extra_refs=extra_refs)
+                outputs, illegal = engine.try_run(
+                    entry.program, inputs, extra_refs=extra_refs, **clpc
+                )
         except _runtime.ReplayLost as exc:
             # Committed, no outputs. The key is refused for the life of the process.
             self._refuse(entry, f"replay_lost_{exc.code}", repr(exc))

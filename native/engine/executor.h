@@ -277,6 +277,9 @@ struct RunOptions {
   // from inside it (Engine::peek).
   int fill = -1;
   std::function<void(size_t)> after_step;
+  // F3 (opt-in, MTPLX_CLPC_WORKGROUP=1): bracket the commit_run encode with
+  // one workgroup interval (clpc_workgroup.h).  Set by the qwen4.verify site.
+  bool clpc_track = false;
 };
 
 class Engine {
@@ -483,6 +486,9 @@ class Engine {
 
  private:
   friend class Program;
+
+  // F3: clpc_enabled() at construction, the same process value for every Engine.
+  const bool clpc_enabled_;
 
   struct PoolSlot {
     mx::allocator::Buffer buffer{nullptr};

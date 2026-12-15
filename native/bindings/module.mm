@@ -10,6 +10,7 @@
 #include <nanobind/stl/string.h>
 
 #import "../engine/executor.h"
+#include "../engine/clpc_workgroup.h"
 #include "../engine/history_rows.h"
 #include "../engine/ple_ssd.h"
 #import "../engine/v3_metal_registry.h"
@@ -1573,6 +1574,18 @@ NB_MODULE(_engine, m) {
   m.def("pipelines_seen", []() { return pipelines_seen(); });
   m.def("own_queue_count", []() { return own_queue_count(); });
   m.def("external_in_flight_count", []() { return external_in_flight_count(); });
+  // F3 (opt-in): process singleton, no Engine is created or touched.
+  m.def("clpc_bind_owner_thread", []() { clpc_bind_owner_thread(); });
+  m.def("clpc_leave", []() { clpc_leave(); });
+  m.def("clpc_counters", []() {
+    uint64_t joins = 0, starts = 0, misses = 0;
+    clpc_counters(&joins, &starts, &misses);
+    nb::dict d;
+    d["clpc_joins"] = joins;
+    d["interval_starts"] = starts;
+    d["interval_misses"] = misses;
+    return d;
+  });
   m.def("kernel", [](int kernel_id) -> nb::object {
     KernelInfo* kernel = kernel_by_id(kernel_id);
     if (kernel == nullptr) {
@@ -1908,7 +1921,8 @@ NB_MODULE(_engine, m) {
              bool copy_inline,
              bool null_encoder,
              int fill,
-             nb::object after_step) {
+             nb::object after_step,
+             bool clpc_track) {
             // A tuple of our own keeps every input object alive while the
             // interpreter lock is released, without adding a holder to the
             // arrays themselves.
@@ -1936,6 +1950,7 @@ NB_MODULE(_engine, m) {
             options.skip_drain = skip_drain;
             options.split = split;
             options.fill = fill;
+            options.clpc_track = clpc_track;
             // A Python error inside the observer ends the observing, not the
             // run: the GPU work is already committed launch by launch.
             std::string observer_error;
@@ -1983,7 +1998,8 @@ NB_MODULE(_engine, m) {
           "copy_inline"_a = false,
           "null_encoder"_a = false,
           "fill"_a = -1,
-          "after_step"_a = nb::none())
+          "after_step"_a = nb::none(),
+          "clpc_track"_a = false)
       .def(
           "submit",
           [](PyEngine& self,
@@ -1994,7 +2010,8 @@ NB_MODULE(_engine, m) {
              int dispatch,
              int barriers,
              int min_run,
-             bool encode_early) {
+             bool encode_early,
+             bool clpc_track) {
             // The first half of a run: returns once the launches are
             // committed.  "" means in flight; any other answer is a reason
             // exactly as `run` gives one.
@@ -2018,6 +2035,7 @@ NB_MODULE(_engine, m) {
             options.min_run = min_run;
             options.split = split;
             options.encode_early = encode_early;
+            options.clpc_track = clpc_track;
             nb::gil_scoped_release release;
             return self.engine->submit(program.program, arrays, options);
           },
@@ -2028,7 +2046,8 @@ NB_MODULE(_engine, m) {
           "dispatch"_a = 0,
           "barriers"_a = 0,
           "min_run"_a = 4,
-          "encode_early"_a = false)
+          "encode_early"_a = false,
+          "clpc_track"_a = false)
       .def(
           "collect",
           [](PyEngine& self, uint64_t timeout_ms) {

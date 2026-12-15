@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from . import clpc
 from . import runtime as engine_runtime
 from . import sites
 from .site import ReplaySite
@@ -103,6 +104,7 @@ def verify_site(runtime: Any) -> ReplaySite:
         names=named_model_arrays,
         output_names=_verify_output_name,
         settle_copies=True,
+        clpc_track=clpc.ENABLED,
     )
     eng = getattr(site, "_engine", None)
     if eng is not None:
