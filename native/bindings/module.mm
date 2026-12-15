@@ -1584,6 +1584,9 @@ NB_MODULE(_engine, m) {
     d["clpc_joins"] = joins;
     d["interval_starts"] = starts;
     d["interval_misses"] = misses;
+    // The C++ decision (env, AC power, timebase): it can be false while the
+    // Python flag is on (A22 W2). Stamped per request as clpc_native_enabled.
+    d["native_enabled"] = clpc_enabled() ? 1 : 0;
     return d;
   });
   m.def("kernel", [](int kernel_id) -> nb::object {

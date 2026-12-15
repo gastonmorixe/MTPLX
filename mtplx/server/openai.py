@@ -21389,6 +21389,10 @@ def _stamp_clpc_delta(record: dict[str, Any], baseline: dict[str, Any] | None) -
             now = _clpc.counters()
         except Exception:
             now = None
+    # The C++ decision can be off while the Python flag is on (battery, no
+    # power source info, bad timebase): then every delta is 0 by design.
+    native = now.get("native_enabled") if isinstance(now, dict) else None
+    record["clpc_native_enabled"] = bool(native) if native is not None else "unknown"
     for key in _CLPC_COUNTER_KEYS:
         if isinstance(start, dict) and isinstance(now, dict) and key in start and key in now:
             record[key] = int(now[key]) - int(start[key])
@@ -21535,7 +21539,10 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     _stamp_splice_telemetry(record)
     _record_session_native_totals(state, record)
     _telemetry_baseline = _pop_request_telemetry_baseline(record.get("request_id"))
-    _stamp_clpc_delta(record, _telemetry_baseline)
+    try:
+        _stamp_clpc_delta(record, _telemetry_baseline)
+    except Exception:  # telemetry must never break the request record
+        record["clpc_enabled"] = "unknown"
     # The speed and quality dial this row was served at (mtplx/precision.py).
     for key, value in (getattr(state, "precision_fields", None) or {}).items():
         record.setdefault(key, value)

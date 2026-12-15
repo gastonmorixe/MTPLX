@@ -13,10 +13,14 @@ import os
 import sys
 from typing import Any
 
+from . import runtime as _runtime
+
+# runtime.mode() is the engine switch with all its off spellings (off, false,
+# no, none, disable...). Importing runtime is cheap: mlx loads lazily.
 ENABLED: bool = (
     sys.platform == "darwin"
     and os.environ.get("MTPLX_CLPC_WORKGROUP") == "1"
-    and os.environ.get("MTPLX_NATIVE_ENGINE", "1") != "0"
+    and _runtime.mode() != "0"
 )
 
 _bind: Any = None
@@ -24,8 +28,6 @@ _leave: Any = None
 _counters: Any = None
 
 if ENABLED:
-    from . import runtime as _runtime
-
     try:
         _native = _runtime.native_module()
     except Exception as exc:  # EngineUnavailable: no module, no fallback
@@ -55,7 +57,9 @@ def leave() -> None:
 
 
 def counters() -> dict[str, int] | None:
-    """``{clpc_joins, interval_starts, interval_misses}`` process totals, or None when off."""
+    """``{clpc_joins, interval_starts, interval_misses, native_enabled}`` process
+    totals, or None when off.  ``native_enabled`` is the C++ decision (env,
+    AC power, timebase), which can be 0 while the Python flag is on."""
     if not ENABLED:
         return None
     return dict(_counters())
