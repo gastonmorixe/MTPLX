@@ -5,7 +5,8 @@ native init):
 
 - unset: stock.  Every function here returns at once, no native call.
 - ``off``: no workgroup and no policy call, but the decode thread is bound,
-  named and sampled, so the stock arm also gets per-request stamps.
+  named and sampled at request start and end, so the stock arm also gets
+  per-request stamps.  The verify loop stays stock (no tracked encode).
 - ``wg``: AudioWorkIntervalCreate workgroup, join plus one interval per verify.
 - ``wg_iv``: the same sequence on an os_workgroup_interval_create workgroup
   (SPI, dlsym).  A missing symbol or a null workgroup runs stock and is
@@ -61,6 +62,10 @@ def _read_importance() -> int:
 ARM: str | None = _read_arm() if sys.platform == "darwin" and _runtime.mode() != "0" else None
 # Armed: any arm value, also "off".  Unset is the stock path.
 ENABLED: bool = ARM is not None
+# Tracked verify encodes (the native interval scope and its per-verify sample).
+# Not "off": the control arm keeps a stock verify loop and gets its decode
+# thread stamps from the request start and end samples only.
+TRACK: bool = ARM in ("wg", "wg_iv", "pri55")
 # The workgroup arms.
 WORKGROUP: bool = ARM in ("wg", "wg_iv")
 PRI_IMPORTANCE: int = _read_importance() if ARM == "pri55" else _PRI_IMPORTANCE_DEFAULT
@@ -114,16 +119,17 @@ def window_reset() -> None:
     _native.clpc_window_reset()
 
 
-def counters() -> dict[str, Any] | None:
+def counters(sample: bool = True) -> dict[str, Any] | None:
     """Process totals and the decode thread state, or None when unset.
 
     Keys: ``clpc_joins, interval_starts, interval_misses, native_enabled`` and
-    the ``clpc_status`` fields.  It takes one thread_info sample of the decode
-    thread first.  ``native_enabled`` is the C++ decision (arm, AC power,
-    timebase), which can be 0 while a workgroup arm is set."""
+    the ``clpc_status`` fields.  With ``sample`` it takes one thread_info
+    sample of the decode thread first.  ``native_enabled`` is the C++ decision
+    (arm, AC power, timebase), which can be 0 while a workgroup arm is set."""
     if not ENABLED:
         return None
-    _native.clpc_decode_sample()
+    if sample:
+        _native.clpc_decode_sample()
     out = dict(_native.clpc_counters())
     out.update(dict(_native.clpc_status()))
     return out

@@ -327,7 +327,8 @@ bool load_symbols() {
     // attr).  Same shape as AudioWorkIntervalCreate.  No AudioToolbox call.
     g_create = reinterpret_cast<AudioWorkIntervalCreateFn>(
         dlsym(RTLD_DEFAULT, "os_workgroup_interval_create"));
-  } else {
+  } else if (g_arm == kClpcArmWg) {
+    // AudioToolbox loads only in the wg arm.
     void* audio =
         dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY);
     if (audio == nullptr) {
@@ -337,6 +338,8 @@ bool load_symbols() {
     }
     g_create =
         reinterpret_cast<AudioWorkIntervalCreateFn>(dlsym(audio, "AudioWorkIntervalCreate"));
+  } else {
+    return false;
   }
   g_join = reinterpret_cast<WorkgroupJoinFn>(dlsym(RTLD_DEFAULT, "os_workgroup_join"));
   g_leave = reinterpret_cast<WorkgroupLeaveFn>(dlsym(RTLD_DEFAULT, "os_workgroup_leave"));

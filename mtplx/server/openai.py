@@ -21334,12 +21334,14 @@ def _capture_request_telemetry_baseline(
     except Exception:
         stage_start = None
     # F3: process clpc counters at request start (no native call when unset).
-    # A new decode-thread priority window starts here.
+    # A new decode-thread priority window starts here. The baseline is read
+    # first with no sample, so the window_reset sample is the request start
+    # sample and "off" stamps clpc_decode_samples == 2 (start plus end).
     clpc_start: dict[str, Any] | None = None
     if _clpc.ENABLED:
         try:
+            clpc_start = _clpc.counters(sample=False)
             _clpc.window_reset()
-            clpc_start = _clpc.counters()
         except Exception:
             clpc_start = None
     with _ACTIVE_REQUEST_TELEMETRY_LOCK:
@@ -21583,6 +21585,7 @@ def _stamp_clpc_delta(record: dict[str, Any], baseline: dict[str, Any] | None) -
             record[key] = "unknown"
     if not isinstance(now, dict):
         record["clpc_decode_tid"] = "unknown"
+        record.setdefault("clpc_wi_flags", None)
         return
     record["clpc_decode_tid"] = int(now.get("decode_tid") or 0) or None
     record["clpc_decode_name"] = now.get("decode_name") or None
@@ -21612,6 +21615,8 @@ def _stamp_clpc_delta(record: dict[str, Any], baseline: dict[str, Any] | None) -
             record["clpc_wi_flags"] = None
         else:
             record["clpc_wi_flags"] = "unavailable" if wi == "unavailable" else f"failed:{now.get('wi_rc')}"
+    # Every armed row has the key (None outside the workgroup arms).
+    record.setdefault("clpc_wi_flags", None)
     try:
         helpers = _clpc.audio_helpers()
     except Exception:

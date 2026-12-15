@@ -488,7 +488,8 @@ class Engine {
  private:
   friend class Program;
 
-  // F3: clpc_armed() at construction, the same process value for every Engine.
+  // F3: armed and not the "off" arm, at construction, the same process value
+  // for every Engine.  False keeps the interval scope closed on every verify.
   const bool clpc_armed_;
 
   struct PoolSlot {

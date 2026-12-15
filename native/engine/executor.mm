@@ -414,7 +414,7 @@ struct Engine::OutputBufferPool {
 // ------------------------------------------------------------------- Engine
 
 Engine::Engine()
-    : clpc_armed_(clpc_armed()),
+    : clpc_armed_(clpc_armed() && clpc_arm() != kClpcArmOff),
       deferred_cb_error_(std::make_shared<std::atomic<bool>>(false)),
       output_pool_(std::make_shared<OutputBufferPool>()) {}
 

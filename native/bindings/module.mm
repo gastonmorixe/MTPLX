@@ -1785,7 +1785,10 @@ NB_MODULE(_engine, m) {
     static const char* kCreate[] = {"not_tried", "ok", "no_symbol", "null", "no_join_symbols"};
     static const char* kWi[] = {"not_tried", "ok", "unavailable", "failed"};
     nb::dict d;
-    d["arm"] = clpc_armed() ? kArms[st.arm & 3] : "unset";
+    const char* arm_label = clpc_armed() ? kArms[st.arm & 3] : "unset";
+    d["arm"] = arm_label;
+    // The same value under the stamp key, so a strings check finds the key.
+    d["clpc_arm"] = arm_label;
     d["create_status"] = kCreate[(st.create_status >= 0 && st.create_status <= 4) ? st.create_status : 0];
     d["latched_off"] = st.latched_off;
     d["decode_tid"] = st.decode_tid;

@@ -104,7 +104,7 @@ def verify_site(runtime: Any) -> ReplaySite:
         names=named_model_arrays,
         output_names=_verify_output_name,
         settle_copies=True,
-        clpc_track=clpc.ENABLED,
+        clpc_track=clpc.TRACK,
     )
     eng = getattr(site, "_engine", None)
     if eng is not None:
