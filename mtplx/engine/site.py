@@ -3025,19 +3025,28 @@ class ReplaySite:
         # slices and served when it finishes late; only at the hard limit or
         # on a stopped request is it given up.
         run = getattr(engine, "run_patient", None)
-        # F3: given only when on, so an engine stand-in without the keyword
-        # is not refused with run_error while the flag is off.
-        clpc = {"clpc_track": True} if self._clpc_track else {}
+        # F3: the keyword is given only when on, so an engine stand-in without
+        # it is not refused with run_error while the flag is off, and the
+        # flag-off calls are the stock calls with no extra dict (A62 S1).
         try:
             if run is not None:
-                outputs, illegal = run(
-                    entry.program, inputs, extra_refs=extra_refs,
-                    slice_ms=2000, limit_ms=30_000, should_stop=should_stop, **clpc,
+                if self._clpc_track:
+                    outputs, illegal = run(
+                        entry.program, inputs, extra_refs=extra_refs,
+                        slice_ms=2000, limit_ms=30_000, should_stop=should_stop,
+                        clpc_track=True,
+                    )
+                else:
+                    outputs, illegal = run(
+                        entry.program, inputs, extra_refs=extra_refs,
+                        slice_ms=2000, limit_ms=30_000, should_stop=should_stop,
+                    )
+            elif self._clpc_track:
+                outputs, illegal = engine.try_run(
+                    entry.program, inputs, extra_refs=extra_refs, clpc_track=True
                 )
             else:
-                outputs, illegal = engine.try_run(
-                    entry.program, inputs, extra_refs=extra_refs, **clpc
-                )
+                outputs, illegal = engine.try_run(entry.program, inputs, extra_refs=extra_refs)
         except _runtime.ReplayLost as exc:
             # Committed, no outputs. The key is refused for the life of the process.
             self._refuse(entry, f"replay_lost_{exc.code}", repr(exc))
