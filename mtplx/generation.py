@@ -52,6 +52,12 @@ from .deepseek_v4_adaptive_width import (
 )
 from .errors import is_allocation_failure
 from .progress_heartbeat import tick as _owner_progress_tick
+from .engine import clpc as _clpc
+
+# F3 (opt-in, MTPLX_CLPC_ARM wg, wg_iv or pri55): one CLPC interval around
+# each generate_mtpk verify round, read once.  False (unset or off) makes no
+# call: one bool test per round.
+_CLPC_TRACK = _clpc.TRACK
 from .cache_state import (
     CacheSnapshot,
     detach_array_leaf,
@@ -15750,6 +15756,9 @@ def generate_mtpk(
                     time.perf_counter() - started_indexer_stage,
                 )
         set_native_mlp_context(len(tokens))
+        # F3: open the verify round interval on the owner thread, before the
+        # verify forward encodes (the qwen4 fixed-M4 replay on this model).
+        clpc_deadline = _clpc.verify_begin() if _CLPC_TRACK else 0
         started_forward = time.perf_counter()
         captures = None
         family_capture_scope = (
@@ -16065,6 +16074,11 @@ def generate_mtpk(
         else:
             verify_eval_timings = _eval_verify_outputs(accept_logits, verify_hidden)
         elapsed_verify_eval = time.perf_counter() - started_eval
+        # F3: the verify outputs are on the host, the round interval ends.  An
+        # exception before here leaves it open, and the owner loop finishes it
+        # (clpc.leave at the end of each work item).
+        if clpc_deadline:
+            _clpc.verify_end(clpc_deadline)
         eval_attributed = sum(float(value) for value in verify_eval_timings.values())
         elapsed_verify_eval_unattributed = max(
             0.0, elapsed_verify_eval - eval_attributed

@@ -1,6 +1,7 @@
 // Sealing a program and replaying it.
 
 #import "executor.h"
+#import "clpc_workgroup.h"
 
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -205,7 +206,7 @@ Program::~Program() {
 
 // ------------------------------------------------------------------- Engine
 
-Engine::Engine() = default;
+Engine::Engine() : clpc_armed_(clpc_armed() && clpc_arm() != kClpcArmOff) {}
 
 Engine::~Engine() {
   // Releasing the queue makes Metal purge its resource pool, which
@@ -1533,7 +1534,10 @@ std::string Engine::run(
         }
       } else if (n_steps > 0) {
         Flight flight;
-        commit_run(program, options, &flight, &stats);
+        {
+          ClpcIntervalScope clpc_scope(clpc_armed_ && options.clpc_track);
+          commit_run(program, options, &flight, &stats);
+        }
         if (options.encode_early && !options.skip_drain) {
           const uint64_t drain_start = now_ns();
           std::string declined = finish_early(program, &flight);
@@ -1609,7 +1613,10 @@ std::string Engine::submit(
   flight_.stats.grown_bytes = grown_now_bytes_;
   @autoreleasepool {
     if (!program->steps.empty()) {
-      commit_run(*program, options, &flight_, &flight_.stats);
+      {
+        ClpcIntervalScope clpc_scope(clpc_armed_ && options.clpc_track);
+        commit_run(*program, options, &flight_, &flight_.stats);
+      }
       if (options.encode_early && !options.skip_drain) {
         const uint64_t drain_start = now_ns();
         std::string declined = finish_early(*program, &flight_);

@@ -13,6 +13,7 @@ import sys
 from collections import Counter, deque
 
 from . import progress_heartbeat
+from .engine import clpc
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from threading import Condition, Event, Thread, get_ident
@@ -896,6 +897,12 @@ class ModelWorkScheduler:
     def _run_loop(self) -> None:
         self._owner_thread_id = get_ident()
         self.owner_qos = _pin_owner_thread_qos()
+        # F3 (opt-in, MTPLX_CLPC_ARM): only the main model scheduler binds.
+        # The first bind wins. pri55 raises the thread after the stock QoS pin
+        # above, so the raised state is the final one.
+        if clpc.ENABLED and self.name == "mtplx-model":
+            clpc.bind_owner_thread()
+            clpc.apply_priority()
         while True:
             item = self._take_next()
             if item is None:
@@ -937,6 +944,10 @@ class ModelWorkScheduler:
             except BaseException as exc:
                 item.future.set_exception(exc)
             finally:
+                # F3: every work item ends unjoined (idempotent, owner thread
+                # only), so the thread never parks or exits joined.
+                if clpc.WORKGROUP:
+                    clpc.leave()
                 progress_heartbeat.tick()
                 run_duration_s = max(0.0, time.monotonic() - now)
                 with self._condition:

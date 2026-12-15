@@ -251,6 +251,10 @@ struct RunOptions {
   // from inside it (Engine::peek).
   int fill = -1;
   std::function<void(size_t)> after_step;
+  // F3 (opt-in, MTPLX_CLPC_ARM set): sample the decode thread and, for the
+  // workgroup arms, bracket the commit_run encode with one interval
+  // (clpc_workgroup.h).  Set by the qwen4.verify site.
+  bool clpc_track = false;
 };
 
 class Engine {
@@ -431,6 +435,10 @@ class Engine {
 
  private:
   friend class Program;
+
+  // F3: armed and not the "off" arm, at construction, the same process value
+  // for every Engine.  False keeps the interval scope closed on every verify.
+  const bool clpc_armed_;
 
   struct PoolSlot {
     mx::allocator::Buffer buffer{nullptr};
