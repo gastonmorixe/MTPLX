@@ -797,6 +797,7 @@ class Engine:
         *,
         profile: bool = False,
         extra_refs: int = 1,
+        clpc_track: bool = False,
     ):
         """Replay if legal.  Returns ``(outputs, "")`` or ``(None, reason)``.
 
@@ -812,6 +813,9 @@ class Engine:
         """
 
         dispatch, barriers = self._form(program)
+        # F3: the keyword is given only when on, so a module without it
+        # (older build) still runs every call with the flag off.
+        extra = {"clpc_track": True} if clpc_track else {}
         reason, outputs = self._native.run(
             program.native,
             inputs,
@@ -824,6 +828,7 @@ class Engine:
             barriers,
             self.min_run,
             self.copy_inline,
+            **extra,
         )
         if reason:
             decline, lost = _failure(reason, program)
@@ -1018,7 +1023,9 @@ class Engine:
 
     # A replay in two halves, so the caller can work while the GPU does.
 
-    def submit(self, program: Program, inputs: list, *, extra_refs: int = 1) -> str:
+    def submit(
+        self, program: Program, inputs: list, *, extra_refs: int = 1, clpc_track: bool = False
+    ) -> str:
         """Commit the program's launches and return.  ``""``: in flight.
 
         Any other answer is a reason as from ``try_run``: nothing was touched
@@ -1040,7 +1047,11 @@ class Engine:
         if self.encode_early:
             # Only a module that has the option is given it (0.6.1 on).
             options.append(True)
-        reason = self._native.submit(*options)
+        if clpc_track:
+            # F3: given only when on (see try_run).
+            reason = self._native.submit(*options, clpc_track=True)
+        else:
+            reason = self._native.submit(*options)
         decline, lost = _failure(reason, program)
         if lost is not None:
             raise lost
@@ -1126,6 +1137,7 @@ class Engine:
         limit_ms: int | None = 30_000,
         should_stop: Any = None,
         then_prepare: Any = None,
+        clpc_track: bool = False,
     ) -> tuple[list | None, str]:
         """``try_run`` whose wait can be watched: ``(outputs, "")`` or ``(None, reason)``.
 
@@ -1137,11 +1149,13 @@ class Engine:
         """
 
         if not hasattr(self._native, "submit"):  # a module older than 0.6.0
-            outputs, reason = self.try_run(program, inputs, extra_refs=extra_refs)
+            outputs, reason = self.try_run(
+                program, inputs, extra_refs=extra_refs, clpc_track=clpc_track
+            )
             if outputs is not None and then_prepare is not None:
                 then_prepare()
             return outputs, reason
-        reason = self.submit(program, inputs, extra_refs=extra_refs)
+        reason = self.submit(program, inputs, extra_refs=extra_refs, clpc_track=clpc_track)
         if reason:
             return None, reason
         if then_prepare is None:

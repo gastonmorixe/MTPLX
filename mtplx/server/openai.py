@@ -72,6 +72,7 @@ from fastapi.responses import (
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr
 
 from mtplx import progress_heartbeat
+from mtplx.engine import clpc as _clpc
 from mtplx.a3b_mtp_batch import (
     A3B_MTP_BATCH_MAX_CONTEXT_TOKENS,
     A3BMTPBatchCapacityError,
@@ -21332,6 +21333,15 @@ def _capture_request_telemetry_baseline(
             stage_start = _compute_stage_native_metrics(native_health, stats=None)
     except Exception:
         stage_start = None
+    # F3: process clpc counters at request start (no native call when unset).
+    # A new decode-thread priority window starts here.
+    clpc_start: dict[str, Any] | None = None
+    if _clpc.ENABLED:
+        try:
+            _clpc.window_reset()
+            clpc_start = _clpc.counters()
+        except Exception:
+            clpc_start = None
     with _ACTIVE_REQUEST_TELEMETRY_LOCK:
         if len(_ACTIVE_REQUEST_TELEMETRY_BASELINES) >= _MAX_ACTIVE_TELEMETRY_BASELINES:
             oldest = next(iter(_ACTIVE_REQUEST_TELEMETRY_BASELINES), None)
@@ -21341,6 +21351,7 @@ def _capture_request_telemetry_baseline(
             "energy_source": energy_source,
             "energy_start_j": energy_start_j,
             "stage_start": stage_start,
+            "clpc_start": clpc_start,
         }
 
 
@@ -21534,6 +21545,82 @@ def _stamp_splice_telemetry(record: dict[str, Any]) -> None:
         record.setdefault("splice_stopped_reason", None)
 
 
+_CLPC_COUNTER_KEYS = ("clpc_joins", "interval_starts", "interval_misses")
+_CLPC_CREATE_LABELS = {"not_tried", "ok", "no_symbol", "null", "no_join_symbols"}
+
+
+def _stamp_clpc_delta(record: dict[str, Any], baseline: dict[str, Any] | None) -> None:
+    """F3: per-request clpc stamps (best-effort).
+
+    Unset: ``clpc_arm: "unset"``, ``clpc_enabled: false`` and zero counters,
+    with no native call. Armed (any MTPLX_CLPC_ARM, also ``off``): counter
+    deltas (``"unknown"`` with no baseline, never the process total) and the
+    decode thread state sampled over the request window.
+    """
+    record["clpc_arm"] = _clpc.arm_label()
+    if not _clpc.ENABLED:
+        record["clpc_enabled"] = False
+        for key in _CLPC_COUNTER_KEYS:
+            record[key] = 0
+        return
+    record["clpc_enabled"] = True
+    start = baseline.get("clpc_start") if isinstance(baseline, dict) else None
+    now: dict[str, Any] | None = None
+    try:
+        # One thread_info sample of the decode thread at the request end.
+        now = _clpc.counters()
+    except Exception:
+        now = None
+    # The C++ decision can be off while a workgroup arm is set (battery, no
+    # power source info, bad timebase, a latched failure): then every delta
+    # is 0 by design.
+    native = now.get("native_enabled") if isinstance(now, dict) else None
+    record["clpc_native_enabled"] = bool(native) if native is not None else "unknown"
+    for key in _CLPC_COUNTER_KEYS:
+        if isinstance(start, dict) and isinstance(now, dict) and key in start and key in now:
+            record[key] = int(now[key]) - int(start[key])
+        else:
+            record[key] = "unknown"
+    if not isinstance(now, dict):
+        record["clpc_decode_tid"] = "unknown"
+        return
+    record["clpc_decode_tid"] = int(now.get("decode_tid") or 0) or None
+    record["clpc_decode_name"] = now.get("decode_name") or None
+    record["clpc_decode_pri_min"] = now.get("pri_min")
+    record["clpc_decode_pri_max"] = now.get("pri_max")
+    record["clpc_decode_maxpri"] = now.get("maxpri")
+    record["clpc_decode_policy"] = now.get("policy")
+    qos = now.get("qos")
+    record["clpc_decode_qos"] = hex(int(qos)) if isinstance(qos, int) and qos >= 0 else None
+    record["clpc_decode_samples"] = (
+        int(now["samples"]) - int(start["samples"])
+        if isinstance(start, dict) and "samples" in start and "samples" in now
+        else "unknown"
+    )
+    arm = _clpc.ARM
+    if arm == "pri55":
+        record["clpc_pri_rc"] = now.get("pri_rc")
+        record["clpc_pri_importance"] = now.get("pri_importance")
+    if arm in ("wg", "wg_iv"):
+        create = now.get("create_status")
+        record["clpc_create_status"] = create if create in _CLPC_CREATE_LABELS else "unknown"
+        record["clpc_latched_off"] = bool(now.get("latched_off"))
+        wi = now.get("wi_status")
+        if wi == "ok":
+            record["clpc_wi_flags"] = hex(int(now.get("wi_flags") or 0))
+        elif wi == "not_tried":
+            record["clpc_wi_flags"] = None
+        else:
+            record["clpc_wi_flags"] = "unavailable" if wi == "unavailable" else f"failed:{now.get('wi_rc')}"
+    try:
+        helpers = _clpc.audio_helpers()
+    except Exception:
+        helpers = None
+    if isinstance(helpers, dict):
+        record["clpc_audio_helpers"] = int(helpers.get("named", 0))
+        record["clpc_audio_helpers_unnamed_rt"] = int(helpers.get("unnamed_rt", 0))
+
+
 def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> bool:
     """Single sink for per-request telemetry records.
 
@@ -21673,7 +21760,12 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     _stamp_prefix_reuse_metrics(state, record)
     _stamp_splice_telemetry(record)
     _record_session_native_totals(state, record)
-    _pop_request_telemetry_baseline(record.get("request_id"))
+    _telemetry_baseline = _pop_request_telemetry_baseline(record.get("request_id"))
+    try:
+        _stamp_clpc_delta(record, _telemetry_baseline)
+    except Exception:  # telemetry must never break the request record
+        record["clpc_enabled"] = "unknown"
+        record.setdefault("clpc_arm", "unknown")
     # The speed and quality dial this row was served at (mtplx/precision.py).
     for key, value in (getattr(state, "precision_fields", None) or {}).items():
         record.setdefault(key, value)

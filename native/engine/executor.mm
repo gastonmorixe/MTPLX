@@ -1,6 +1,7 @@
 // Sealing a program and replaying it.
 
 #import "executor.h"
+#import "clpc_workgroup.h"
 #import "ple_ssd.h"
 
 #import <objc/message.h>
@@ -413,7 +414,8 @@ struct Engine::OutputBufferPool {
 // ------------------------------------------------------------------- Engine
 
 Engine::Engine()
-    : deferred_cb_error_(std::make_shared<std::atomic<bool>>(false)),
+    : clpc_armed_(clpc_armed()),
+      deferred_cb_error_(std::make_shared<std::atomic<bool>>(false)),
       output_pool_(std::make_shared<OutputBufferPool>()) {}
 
 Engine::~Engine() {
@@ -2306,7 +2308,11 @@ std::string Engine::run(
         }
       } else if (n_steps > 0) {
         Flight flight;
-        std::string commit_err = commit_run(program, options, &flight, &stats);
+        std::string commit_err;
+        {
+          ClpcIntervalScope clpc_scope(clpc_armed_ && options.clpc_track);
+          commit_err = commit_run(program, options, &flight, &stats);
+        }
         if (!commit_err.empty()) {
           if (commit_err.rfind("failed:", 0) != 0) {
             release_run(program);
@@ -2448,7 +2454,11 @@ std::string Engine::submit(
   flight_.stats.grown_bytes = grown_now_bytes_;
   @autoreleasepool {
     if (!program->steps.empty()) {
-      std::string commit_err = commit_run(*program, options, &flight_, &flight_.stats);
+      std::string commit_err;
+      {
+        ClpcIntervalScope clpc_scope(clpc_armed_ && options.clpc_track);
+        commit_err = commit_run(*program, options, &flight_, &flight_.stats);
+      }
       if (!commit_err.empty()) {
         release_run(*program);
         flight_ = Flight();

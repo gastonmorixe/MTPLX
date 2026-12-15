@@ -14,6 +14,7 @@
 #include "../engine/batch_mtp_copy.h"
 #import "../engine/dense_replay.h"
 #import "../engine/executor.h"
+#include "../engine/clpc_workgroup.h"
 #include "../engine/history_rows.h"
 #include "../engine/ple_ssd.h"
 #import "../engine/v3_metal_registry.h"
@@ -1745,6 +1746,69 @@ NB_MODULE(_engine, m) {
   m.def("pipelines_seen", []() { return pipelines_seen(); });
   m.def("own_queue_count", []() { return own_queue_count(); });
   m.def("external_in_flight_count", []() { return external_in_flight_count(); });
+  // F3 (opt-in, MTPLX_CLPC_ARM): process singleton, no Engine is created or touched.
+  m.def("clpc_bind_owner_thread", []() { clpc_bind_owner_thread(); });
+  m.def("clpc_leave", []() { clpc_leave(); });
+  m.def("clpc_counters", []() {
+    uint64_t joins = 0, starts = 0, misses = 0;
+    clpc_counters(&joins, &starts, &misses);
+    nb::dict d;
+    d["clpc_joins"] = joins;
+    d["interval_starts"] = starts;
+    d["interval_misses"] = misses;
+    // The C++ decision (arm, AC power, timebase): it can be false while a
+    // workgroup arm is set. Stamped per request as clpc_native_enabled.
+    d["native_enabled"] = clpc_enabled() ? 1 : 0;
+    return d;
+  });
+  m.def("clpc_pri_apply", [](int importance) { return clpc_pri_apply(importance); });
+  m.def("clpc_decode_sample", []() { clpc_decode_sample(); });
+  m.def("clpc_window_reset", []() { clpc_window_reset(); });
+  m.def("clpc_audio_helpers", []() {
+    int named = 0, unnamed_rt = 0;
+    {
+      nb::gil_scoped_release release;
+      clpc_audio_helpers(&named, &unnamed_rt);
+    }
+    return nb::make_tuple(named, unnamed_rt);
+  });
+  // Probe only: one tracked step on the calling thread, the same scope the
+  // executor puts around the verify encode.
+  m.def("clpc_probe_step", [](uint64_t sleep_us) {
+    nb::gil_scoped_release release;
+    clpc_probe_step(sleep_us);
+  });
+  m.def("clpc_status", []() {
+    ClpcStatus st;
+    clpc_status(&st);
+    static const char* kArms[] = {"off", "wg", "wg_iv", "pri55"};
+    static const char* kCreate[] = {"not_tried", "ok", "no_symbol", "null", "no_join_symbols"};
+    static const char* kWi[] = {"not_tried", "ok", "unavailable", "failed"};
+    nb::dict d;
+    d["arm"] = clpc_armed() ? kArms[st.arm & 3] : "unset";
+    d["create_status"] = kCreate[(st.create_status >= 0 && st.create_status <= 4) ? st.create_status : 0];
+    d["latched_off"] = st.latched_off;
+    d["decode_tid"] = st.decode_tid;
+    d["decode_mach_port"] = st.decode_mach_port;
+    d["decode_name"] = std::string(st.decode_name);
+    if (st.pri_rc == kClpcPriNotCalled) {
+      d["pri_rc"] = nb::none();
+    } else {
+      d["pri_rc"] = st.pri_rc;
+    }
+    d["pri_importance"] = st.pri_importance;
+    d["pri_min"] = st.pri_min;
+    d["pri_max"] = st.pri_max;
+    d["pri_last"] = st.pri_last;
+    d["maxpri"] = st.maxpri;
+    d["policy"] = st.policy;
+    d["qos"] = st.qos;
+    d["samples"] = st.samples;
+    d["wi_status"] = kWi[(st.wi_status >= 0 && st.wi_status <= 3) ? st.wi_status : 0];
+    d["wi_flags"] = st.wi_flags;
+    d["wi_rc"] = st.wi_rc;
+    return d;
+  });
   m.def("kernel", [](int kernel_id) -> nb::object {
     KernelInfo* kernel = kernel_by_id(kernel_id);
     if (kernel == nullptr) {
@@ -2092,7 +2156,8 @@ NB_MODULE(_engine, m) {
              bool copy_inline,
              bool null_encoder,
              int fill,
-             nb::object after_step) {
+             nb::object after_step,
+             bool clpc_track) {
             // A tuple of our own keeps every input object alive while the
             // interpreter lock is released, without adding a holder to the
             // arrays themselves.
@@ -2120,6 +2185,7 @@ NB_MODULE(_engine, m) {
             options.skip_drain = skip_drain;
             options.split = split;
             options.fill = fill;
+            options.clpc_track = clpc_track;
             // A Python error inside the observer ends the observing, not the
             // run: the GPU work is already committed launch by launch.
             std::string observer_error;
@@ -2167,7 +2233,8 @@ NB_MODULE(_engine, m) {
           "copy_inline"_a = false,
           "null_encoder"_a = false,
           "fill"_a = -1,
-          "after_step"_a = nb::none())
+          "after_step"_a = nb::none(),
+          "clpc_track"_a = false)
       .def(
           "submit",
           [](PyEngine& self,
@@ -2178,7 +2245,8 @@ NB_MODULE(_engine, m) {
              int dispatch,
              int barriers,
              int min_run,
-             bool encode_early) {
+             bool encode_early,
+             bool clpc_track) {
             // The first half of a run: returns once the launches are
             // committed.  "" means in flight; any other answer is a reason
             // exactly as `run` gives one.
@@ -2202,6 +2270,7 @@ NB_MODULE(_engine, m) {
             options.min_run = min_run;
             options.split = split;
             options.encode_early = encode_early;
+            options.clpc_track = clpc_track;
             nb::gil_scoped_release release;
             return self.engine->submit(program.program, arrays, options);
           },
@@ -2212,7 +2281,8 @@ NB_MODULE(_engine, m) {
           "dispatch"_a = 0,
           "barriers"_a = 0,
           "min_run"_a = 4,
-          "encode_early"_a = false)
+          "encode_early"_a = false,
+          "clpc_track"_a = false)
       .def(
           "collect",
           [](PyEngine& self, uint64_t timeout_ms) {

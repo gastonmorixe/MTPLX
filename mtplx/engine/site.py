@@ -1907,8 +1907,13 @@ class ReplaySite:
         transform_recording: Callable[[ProgramIR], None] | None = None,
         program_limit: int | None = None,
         program_bytes: int | None = None,
+        clpc_track: bool = False,
     ) -> None:
         self.name = str(name)
+        # F3 (opt-in, MTPLX_CLPC_ARM set): the qwen4.verify site asks the
+        # executor to sample the decode thread and, for the workgroup arms, to
+        # bracket its encode with one workgroup interval.
+        self._clpc_track = bool(clpc_track)
         self._program_limit_override = (
             max(1, int(program_limit)) if program_limit is not None else None
         )
@@ -3147,13 +3152,27 @@ class ReplaySite:
         # on a stopped request is it given up.
         run = getattr(engine, "run_patient", None)
         runs, last = 1, None
+        # F3: the keyword is given only when on, so an engine stand-in without
+        # it is not refused with run_error while the flag is off, and the
+        # flag-off calls are the stock calls with no extra dict.
         try:
             if live_run is not None:
                 outputs, illegal, runs, last = live_run(engine, entry.program, inputs, extra_refs)
             elif run is not None:
-                outputs, illegal = run(
-                    entry.program, inputs, extra_refs=extra_refs,
-                    slice_ms=2000, limit_ms=30_000, should_stop=should_stop,
+                if self._clpc_track:
+                    outputs, illegal = run(
+                        entry.program, inputs, extra_refs=extra_refs,
+                        slice_ms=2000, limit_ms=30_000, should_stop=should_stop,
+                        clpc_track=True,
+                    )
+                else:
+                    outputs, illegal = run(
+                        entry.program, inputs, extra_refs=extra_refs,
+                        slice_ms=2000, limit_ms=30_000, should_stop=should_stop,
+                    )
+            elif self._clpc_track:
+                outputs, illegal = engine.try_run(
+                    entry.program, inputs, extra_refs=extra_refs, clpc_track=True
                 )
             else:
                 outputs, illegal = engine.try_run(entry.program, inputs, extra_refs=extra_refs)
