@@ -26955,6 +26955,10 @@ def generate_mtpk(
                 else "rollback_reforward"
             )
             emit_round(event)
+        elif _probe_log is not None:
+            # Probe: with MTPLX_DROP_EVENTS=1 this reject path skips
+            # emit_round, so flush the staged reject round here.
+            _probe_log.flush(event)
 
         if any(_is_stop(token, stop_token_ids) for token in committed):
             stop_origin = _stop_origin_for_committed(
@@ -26973,6 +26977,11 @@ def generate_mtpk(
         emit_trace()
         if _thermal_pacing_fn is not None:
             _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
+
+    if _probe_log is not None:
+        # Probe self-check line: lets a replay verify that the log covers
+        # every committed token. verify_calls is INFO only (lane counter).
+        _probe_log.finish(committed_tokens=len(tokens), verify_calls=int(verify_calls))
 
     if ccopy_index is not None:
         # Decode no longer reads it: keep it for the conversation's next turn.

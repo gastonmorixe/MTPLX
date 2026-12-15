@@ -142,9 +142,14 @@ class DraftRoundLog:
         self.request_id = request_id
         self.round_idx = 0
         self._pending: dict[str, Any] | None = None
+        # Self-check: staged records lost before a flush, and logged tokens.
+        self.dropped = 0
+        self.logged_tokens = 0
 
     def stage(self, **fields: Any) -> None:
         fields.setdefault("bonus", False)
+        if self._pending is not None:
+            self.dropped += 1
         self._pending = build_round_record(
             launch_id=self.launch_id,
             request_id=self.request_id,
@@ -197,6 +202,33 @@ class DraftRoundLog:
         if isinstance(event, dict) and record["mode"] != "copy":
             record["bonus"] = event.get("bonus_token") is not None
         self.round_idx += 1
+        # Tokens that the round commits: accepted drafts + 1 (primary, or the
+        # bonus/correction that becomes the next primary).
+        self.logged_tokens += int(record["n_accepted"]) + 1
+        self._write(record)
+
+    def finish(self, *, committed_tokens: int, verify_calls: int | None = None) -> None:
+        """Write the per-request self-check line (mode "summary"). A replay
+        compares logged_tokens with committed_tokens. verify_calls is INFO
+        only (counted in lane rounds, not per MTP verify round). logged_tokens
+        can be up to depth above committed_tokens when a round is cut."""
+        if self._pending is not None:
+            self.dropped += 1
+            self._pending = None
+        self._write({
+            "launch_id": str(self.launch_id),
+            "request_id": int(self.request_id),
+            "mode": "summary",
+            "temperature": self.temperature,
+            "prompt_len": self.prompt_len,
+            "committed_tokens": int(committed_tokens),
+            "verify_calls": None if verify_calls is None else int(verify_calls),
+            "logged_rounds": int(self.round_idx),
+            "logged_tokens": int(self.logged_tokens),
+            "dropped_staged": int(self.dropped),
+        })
+
+    def _write(self, record: dict[str, Any]) -> None:
         line = json.dumps(record, separators=(",", ":"))
         with _WRITE_LOCK, open(self.path, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
