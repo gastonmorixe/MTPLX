@@ -53,11 +53,6 @@ from .deepseek_v4_adaptive_width import (
 from .errors import is_allocation_failure
 from .progress_heartbeat import tick as _owner_progress_tick
 from .engine import clpc as _clpc
-
-# F3 (opt-in, MTPLX_CLPC_ARM wg, wg_iv or pri55): one CLPC interval around
-# each generate_mtpk verify round, read once.  False (unset or off) makes no
-# call: one bool test per round.
-_CLPC_TRACK = _clpc.TRACK
 from .cache_state import (
     CacheSnapshot,
     detach_array_leaf,
@@ -167,6 +162,11 @@ from .runtime_options import (
     qwen4_opdiet_enabled,
 )
 from .route_tape import RouteTape, counter_deltas
+
+# F3 (opt-in, MTPLX_CLPC_ARM wg, wg_iv or pri55): one CLPC interval around
+# each generate_mtpk verify round, read once.  False (unset or off) makes no
+# call: one bool test per round.
+_CLPC_TRACK = _clpc.TRACK
 
 Mode = Literal["ar", "mtp1", "mtpk", "mtpa"]
 VerifyStrategy = Literal[
@@ -14126,65 +14126,72 @@ def generate_mtpk(
                         int(compiled_verify_bank.stats["traces"]),
                         int(compiled_verify_bank.stats["fallback_calls"]),
                     )
-                started_forward = time.perf_counter()
-                with _decode_trunk_scope(vision_splice):
-                    event["verify_width"] = 1 + len(_cc_block)
-                    if _cc_bank_route:
-                        # Native-length dispatch; the bank's extended window
-                        # accepts T up to MTPLX_CCOPY_BANK_MAX_LEN and falls
-                        # back internally (same runtime forward, same capture
-                        # backend — byte-identical to the eager branch) when
-                        # a gate refuses.
-                        _cc_logits, _cc_hidden, _cc_captures = (
-                            compiled_verify_bank.forward_ar_capture(
+                # F3: a context-copy verify round, one CLPC interval around
+                # its forward and eval.
+                _cc_clpc = _clpc.verify_begin() if _CLPC_TRACK else 0
+                try:
+                    started_forward = time.perf_counter()
+                    with _decode_trunk_scope(vision_splice):
+                        event["verify_width"] = 1 + len(_cc_block)
+                        if _cc_bank_route:
+                            # Native-length dispatch; the bank's extended window
+                            # accepts T up to MTPLX_CCOPY_BANK_MAX_LEN and falls
+                            # back internally (same runtime forward, same capture
+                            # backend — byte-identical to the eager branch) when
+                            # a gate refuses.
+                            _cc_logits, _cc_hidden, _cc_captures = (
+                                compiled_verify_bank.forward_ar_capture(
+                                    mx.array([[primary] + _cc_block]),
+                                    cache=cache,
+                                    return_hidden=True,
+                                    hidden_variant=base_hidden_variant,
+                                    extended_window=True,
+                                    committed_count=len(tokens) - 1,
+                                )
+                            )
+                            event["verify_route"] = (
+                                compiled_verify_bank.last_dispatch_route("ccopy_bank")
+                            )
+                        else:
+                            event["verify_route"] = "ccopy_block"
+                            if compiled_verify_bank is not None:
+                                compiled_verify_bank.reserve_fixed_m4_window(
+                                    cache,
+                                    committed_count=len(tokens) - 1,
+                                    window_tokens=_cc_T,
+                                )
+                            # Generic (non fixed-M4) banks reserve nothing for a
+                            # copy window; grow their fixed buffers before the
+                            # forward builds its mask. Without this a block that
+                            # straddled the growth edge lost its rows past the
+                            # end (functional clamp) or failed the write.
+                            _cc_grown = ensure_eager_window_capacity(cache, _cc_T)
+                            if _cc_grown:
+                                ccopy_capacity_growths += 1
+                                event["ccopy_capacity_growth"] = int(_cc_grown)
+                            _cc_logits, _cc_hidden, _cc_captures = rt.forward_ar_capture(
                                 mx.array([[primary] + _cc_block]),
                                 cache=cache,
                                 return_hidden=True,
                                 hidden_variant=base_hidden_variant,
-                                extended_window=True,
-                                committed_count=len(tokens) - 1,
+                                capture_backend=verify_core_backend,
                             )
-                        )
-                        event["verify_route"] = (
-                            compiled_verify_bank.last_dispatch_route("ccopy_bank")
-                        )
+                    # Masked copy for acceptance only; the raw rows stay in
+                    # _cc_logits for the row kept below (see accept_logits in the
+                    # MTP verify window).
+                    _cc_accept = (
+                        constraint.mask_window_logits(_cc_logits, _cc_block)
+                        if constraint is not None
+                        else _cc_logits
+                    )
+                    _cc_t_build = time.perf_counter()
+                    if sampler.temperature <= 0:
+                        _cc_g = [int(x) for x in mx.argmax(_cc_accept[0], axis=-1).tolist()]
                     else:
-                        event["verify_route"] = "ccopy_block"
-                        if compiled_verify_bank is not None:
-                            compiled_verify_bank.reserve_fixed_m4_window(
-                                cache,
-                                committed_count=len(tokens) - 1,
-                                window_tokens=_cc_T,
-                            )
-                        # Generic (non fixed-M4) banks reserve nothing for a
-                        # copy window; grow their fixed buffers before the
-                        # forward builds its mask. Without this a block that
-                        # straddled the growth edge lost its rows past the
-                        # end (functional clamp) or failed the write.
-                        _cc_grown = ensure_eager_window_capacity(cache, _cc_T)
-                        if _cc_grown:
-                            ccopy_capacity_growths += 1
-                            event["ccopy_capacity_growth"] = int(_cc_grown)
-                        _cc_logits, _cc_hidden, _cc_captures = rt.forward_ar_capture(
-                            mx.array([[primary] + _cc_block]),
-                            cache=cache,
-                            return_hidden=True,
-                            hidden_variant=base_hidden_variant,
-                            capture_backend=verify_core_backend,
-                        )
-                # Masked copy for acceptance only; the raw rows stay in
-                # _cc_logits for the row kept below (see accept_logits in the
-                # MTP verify window).
-                _cc_accept = (
-                    constraint.mask_window_logits(_cc_logits, _cc_block)
-                    if constraint is not None
-                    else _cc_logits
-                )
-                _cc_t_build = time.perf_counter()
-                if sampler.temperature <= 0:
-                    _cc_g = [int(x) for x in mx.argmax(_cc_accept[0], axis=-1).tolist()]
-                else:
-                    mx.eval(_cc_accept)
+                        mx.eval(_cc_accept)
+                finally:
+                    if _cc_clpc:
+                        _clpc.verify_end(_cc_clpc)
                 _cc_t_eval = time.perf_counter()
                 elapsed_verify = time.perf_counter() - started_forward
                 verify_forward_time += elapsed_verify
@@ -14464,49 +14471,56 @@ def generate_mtpk(
                 if _cb_grown:
                     ccopy_capacity_growths += 1
                     event["ccopy_capacity_growth"] = int(_cb_grown)
-                started_forward = time.perf_counter()
-                _cb_ids = mx.array([[int(primary), *_cb_block]])
-                with (
-                    _decode_trunk_scope(vision_splice),
-                    model_forward_kind("target_verify"),
-                    _cb_scope,
-                ):
-                    # A full-length block replays on the fixed-M4 bank when
-                    # compiled copy windows are on; None is the eager forward.
-                    _cb_compiled = (
-                        compiled_verify_bank.replay_fixed_m4_copy_window(
-                            _cb_ids,
-                            widths=_cb_compiled_widths,
-                            host_input_ids=[int(primary), *_cb_block],
-                            completion_tokens=tokens,
-                            committed_count=len(tokens) - 1,
-                            cache=cache,
+                # F3: a context-copy block round is a verify round, one CLPC
+                # interval around its forward and eval.
+                _cb_clpc = _clpc.verify_begin() if _CLPC_TRACK else 0
+                try:
+                    started_forward = time.perf_counter()
+                    _cb_ids = mx.array([[int(primary), *_cb_block]])
+                    with (
+                        _decode_trunk_scope(vision_splice),
+                        model_forward_kind("target_verify"),
+                        _cb_scope,
+                    ):
+                        # A full-length block replays on the fixed-M4 bank when
+                        # compiled copy windows are on; None is the eager forward.
+                        _cb_compiled = (
+                            compiled_verify_bank.replay_fixed_m4_copy_window(
+                                _cb_ids,
+                                widths=_cb_compiled_widths,
+                                host_input_ids=[int(primary), *_cb_block],
+                                completion_tokens=tokens,
+                                committed_count=len(tokens) - 1,
+                                cache=cache,
+                            )
+                            if _cb_compiled_widths
+                            else None
                         )
-                        if _cb_compiled_widths
-                        else None
+                        if _cb_compiled is not None:
+                            _cb_logits, _cb_hidden = _cb_compiled
+                        else:
+                            _cb_logits, _cb_hidden = rt.forward_ar(
+                                _cb_ids,
+                                cache=cache,
+                                return_hidden=True,
+                                hidden_variant=base_hidden_variant,
+                            )
+                            _note_demotion("copy_round_eager", _COPY_ROUND_EAGER_REASON)
+                    # Masked copy for acceptance only; the raw rows stay in
+                    # _cb_logits for the row kept below (see accept_logits in the
+                    # MTP verify window).
+                    _cb_accept = (
+                        constraint.mask_window_logits(_cb_logits, _cb_block)
+                        if constraint is not None
+                        else _cb_logits
                     )
-                    if _cb_compiled is not None:
-                        _cb_logits, _cb_hidden = _cb_compiled
+                    if sampler.temperature <= 0:
+                        _cb_g = [int(x) for x in mx.argmax(_cb_accept[0], axis=-1).tolist()]
                     else:
-                        _cb_logits, _cb_hidden = rt.forward_ar(
-                            _cb_ids,
-                            cache=cache,
-                            return_hidden=True,
-                            hidden_variant=base_hidden_variant,
-                        )
-                        _note_demotion("copy_round_eager", _COPY_ROUND_EAGER_REASON)
-                # Masked copy for acceptance only; the raw rows stay in
-                # _cb_logits for the row kept below (see accept_logits in the
-                # MTP verify window).
-                _cb_accept = (
-                    constraint.mask_window_logits(_cb_logits, _cb_block)
-                    if constraint is not None
-                    else _cb_logits
-                )
-                if sampler.temperature <= 0:
-                    _cb_g = [int(x) for x in mx.argmax(_cb_accept[0], axis=-1).tolist()]
-                else:
-                    mx.eval(_cb_accept)
+                        mx.eval(_cb_accept)
+                finally:
+                    if _cb_clpc:
+                        _clpc.verify_end(_cb_clpc)
                 elapsed_verify = time.perf_counter() - started_forward
                 # Route Tape: the batched-lane copy block is a verify round like any other;
                 # it carries the block width so the census reads the copy lane's rounds.
@@ -15759,30 +15773,131 @@ def generate_mtpk(
         # F3: open the verify round interval on the owner thread, before the
         # verify forward encodes (the qwen4 fixed-M4 replay on this model).
         clpc_deadline = _clpc.verify_begin() if _CLPC_TRACK else 0
-        started_forward = time.perf_counter()
-        captures = None
-        family_capture_scope = (
-            rt.model.verify_capture_scope()
-            if family_capture_commit_active
-            else contextlib.nullcontext()
-        )
-        with (
-            # The verify phase and, for an image request, its positions:
-            # decode-time trunk forwards rope at sequence_index + mrope delta
-            # (equal axes past the prompt table). Every other trunk forward
-            # of this loop enters the same scope.
-            _decode_trunk_scope(vision_splice),
-            model_forward_kind("target_verify"),
-            # Greedy exactness contract: at t<=0 the verify forward must use
-            # stock matmuls so MTP argmax matches AR argmax at near-ties (the
-            # vk/nax lanes are ~6e-3 off stock, flip band ~1.6e-2 measured
-            # 2026-08-29). Sampled requests keep the fast kernels.
-            exact_verify(sampler.temperature <= 0),
-            family_capture_scope,
-        ):
-            if verify_strategy in {"capture_commit", "graphbank_capture_commit"}:
-                if compiled_verify_bank is not None:
+        try:
+            started_forward = time.perf_counter()
+            captures = None
+            family_capture_scope = (
+                rt.model.verify_capture_scope()
+                if family_capture_commit_active
+                else contextlib.nullcontext()
+            )
+            with (
+                # The verify phase and, for an image request, its positions:
+                # decode-time trunk forwards rope at sequence_index + mrope delta
+                # (equal axes past the prompt table). Every other trunk forward
+                # of this loop enters the same scope.
+                _decode_trunk_scope(vision_splice),
+                model_forward_kind("target_verify"),
+                # Greedy exactness contract: at t<=0 the verify forward must use
+                # stock matmuls so MTP argmax matches AR argmax at near-ties (the
+                # vk/nax lanes are ~6e-3 off stock, flip band ~1.6e-2 measured
+                # 2026-08-29). Sampled requests keep the fast kernels.
+                exact_verify(sampler.temperature <= 0),
+                family_capture_scope,
+            ):
+                if verify_strategy in {"capture_commit", "graphbank_capture_commit"}:
+                    if compiled_verify_bank is not None:
+                        verify_logits, verify_hidden, captures = (
+                            compiled_verify_bank.forward_ar_capture(
+                                verify_input_array,
+                                cache=cache,
+                                return_hidden=True,
+                                hidden_variant=base_hidden_variant,
+                                committed_count=len(tokens) - 1,
+                            )
+                        )
+                        event["verify_route"] = (
+                            compiled_verify_bank.last_dispatch_route("compiled_bank")
+                        )
+                    elif graphbank is not None:
+                        event["verify_route"] = "graphbank"
+                        verify_logits, verify_hidden, captures = (
+                            graphbank.forward_ar_capture(
+                                verify_input_array,
+                                cache=cache,
+                                return_hidden=True,
+                                hidden_variant=base_hidden_variant,
+                            )
+                        )
+                    else:
+                        event["verify_route"] = "eager_capture"
+                        capture_forward = capture_forward_routes[len(draft_tokens) - 1]
+                        verify_logits, verify_hidden, captures = capture_forward(
+                            verify_input_array,
+                            cache=cache,
+                            return_hidden=True,
+                            hidden_variant=base_hidden_variant,
+                            capture_backend=verify_core_backend,
+                        )
+                elif a3b_target_prefix_route is not None and a3b_k2:
+                    # k=2 3-row verify.  Returns the two mid-window rebase states
+                    # (post-row-0, post-row-1); the accept loop picks which one the
+                    # next cycle rebases from after a d1 or d2 reject.
+                    if a3b_rebase_state is not None:
+                        event["verify_route"] = "a3b_m3_rebased"
+                        (
+                            verify_logits,
+                            verify_hidden,
+                            a3b_m3_rebase0_state,
+                            a3b_m3_rebase1_state,
+                        ) = a3b_target_prefix_route.verify_m3_rebased(
+                            verify_input_array, a3b_rebase_state
+                        )
+                        a3b_rebase_state = None
+                    else:
+                        event["verify_route"] = "a3b_m3"
+                        (
+                            verify_logits,
+                            verify_hidden,
+                            a3b_m3_rebase0_state,
+                            a3b_m3_rebase1_state,
+                        ) = a3b_target_prefix_route.verify_m3(verify_input_array)
+                    # a3b_primary_state (the K1 single-rebase leaf) is unused on the
+                    # k=2 path: the reject rebase selects m3 rebase0/rebase1 instead.
+                elif a3b_target_prefix_route is not None:
+                    if a3b_rebase_state is not None:
+                        # Deferred-correction fold: the pending correction is
+                        # this cycle's primary and the verify runs from the
+                        # stashed post-primary state of the cycle that rejected
+                        # it -- the repair_m1 forward never happens.
+                        event["verify_route"] = "a3b_m2_rebased"
+                        verify_logits, verify_hidden, a3b_primary_state = (
+                            a3b_target_prefix_route.verify_m2_rebased(
+                                verify_input_array, a3b_rebase_state
+                            )
+                        )
+                        a3b_rebase_state = None
+                    else:
+                        event["verify_route"] = "a3b_m2"
+                        verify_logits, verify_hidden, a3b_primary_state = (
+                            a3b_target_prefix_route.verify_m2(verify_input_array)
+                        )
+                elif (
+                    qwen4_fixed_m4_compiled_verify
+                    and compiled_verify_bank is not None
+                    and compiled_verify_bank.supports_fixed_verify_width(
+                        verified_token_count
+                    )
+                ):
                     verify_logits, verify_hidden, captures = (
+                        compiled_verify_bank.forward_fixed_m4(
+                            verify_input_array,
+                            host_input_ids=verify_input,
+                            completion_tokens=tokens,
+                            committed_count=len(tokens) - 1,
+                            cache=cache,
+                            return_hidden=True,
+                            hidden_variant=base_hidden_variant,
+                        )
+                    )
+                    event["verify_route"] = (
+                        compiled_verify_bank.last_dispatch_route("compiled_bank_m4")
+                    )
+                elif compiled_verify_bank is not None:
+                    # Replace only the target forward. target_prefix keeps its
+                    # authoritative snapshot/trim, pre-sampling, and correction
+                    # forward; captures here must not change its commit semantics.
+                    verify_logits, verify_hidden, _compiled_captures = (
                         compiled_verify_bank.forward_ar_capture(
                             verify_input_array,
                             cache=cache,
@@ -15792,225 +15907,178 @@ def generate_mtpk(
                         )
                     )
                     event["verify_route"] = (
-                        compiled_verify_bank.last_dispatch_route("compiled_bank")
+                        compiled_verify_bank.last_dispatch_route("compiled_bank_tp")
                     )
                 elif graphbank is not None:
-                    event["verify_route"] = "graphbank"
-                    verify_logits, verify_hidden, captures = (
-                        graphbank.forward_ar_capture(
-                            verify_input_array,
-                            cache=cache,
-                            return_hidden=True,
-                            hidden_variant=base_hidden_variant,
-                        )
-                    )
-                else:
-                    event["verify_route"] = "eager_capture"
-                    capture_forward = capture_forward_routes[len(draft_tokens) - 1]
-                    verify_logits, verify_hidden, captures = capture_forward(
+                    event["verify_route"] = "graphbank_plain"
+                    verify_logits, verify_hidden = graphbank.forward_ar(
                         verify_input_array,
                         cache=cache,
                         return_hidden=True,
                         hidden_variant=base_hidden_variant,
-                        capture_backend=verify_core_backend,
                     )
-            elif a3b_target_prefix_route is not None and a3b_k2:
-                # k=2 3-row verify.  Returns the two mid-window rebase states
-                # (post-row-0, post-row-1); the accept loop picks which one the
-                # next cycle rebases from after a d1 or d2 reject.
-                if a3b_rebase_state is not None:
-                    event["verify_route"] = "a3b_m3_rebased"
-                    (
-                        verify_logits,
-                        verify_hidden,
-                        a3b_m3_rebase0_state,
-                        a3b_m3_rebase1_state,
-                    ) = a3b_target_prefix_route.verify_m3_rebased(
-                        verify_input_array, a3b_rebase_state
-                    )
-                    a3b_rebase_state = None
                 else:
-                    event["verify_route"] = "a3b_m3"
-                    (
-                        verify_logits,
-                        verify_hidden,
-                        a3b_m3_rebase0_state,
-                        a3b_m3_rebase1_state,
-                    ) = a3b_target_prefix_route.verify_m3(verify_input_array)
-                # a3b_primary_state (the K1 single-rebase leaf) is unused on the
-                # k=2 path: the reject rebase selects m3 rebase0/rebase1 instead.
-            elif a3b_target_prefix_route is not None:
-                if a3b_rebase_state is not None:
-                    # Deferred-correction fold: the pending correction is
-                    # this cycle's primary and the verify runs from the
-                    # stashed post-primary state of the cycle that rejected
-                    # it -- the repair_m1 forward never happens.
-                    event["verify_route"] = "a3b_m2_rebased"
-                    verify_logits, verify_hidden, a3b_primary_state = (
-                        a3b_target_prefix_route.verify_m2_rebased(
-                            verify_input_array, a3b_rebase_state
+                    event["verify_route"] = "eager_plain"
+                    verify_logits, verify_hidden = rt.forward_ar(
+                        verify_input_array,
+                        cache=cache,
+                        return_hidden=True,
+                        hidden_variant=base_hidden_variant,
+                    )
+            elapsed_verify_forward = time.perf_counter() - started_forward
+            verify_forward_time += elapsed_verify_forward
+            _add_timing(event, "verify_forward", elapsed_verify_forward)
+            # The rows the window is verified and sampled against. Under a grammar
+            # constraint each is masked at its own grammar position (as the AR lane
+            # masks each step), so acceptance, residual corrections and the
+            # pre-computed bonus distributions draw from the masked target law at
+            # every drafted position. The mask lives only in this copy:
+            # verify_logits stays the model's raw output, because its rows become
+            # the row kept for the next cycle, the repair rows and the final state
+            # the session bank stores, and one request's grammar must never reach
+            # another request that restores that state.
+            accept_logits = verify_logits
+            if constraint is not None:
+                started_window_mask = time.perf_counter()
+                accept_logits = constraint.mask_window_logits(
+                    verify_logits, draft_tokens[: max(0, int(verified_token_count) - 1)]
+                )
+                _add_timing(
+                    event,
+                    "constraint_window_mask",
+                    time.perf_counter() - started_window_mask,
+                )
+            target_distribution_batch = None
+            target_distributions = None
+            target_prefix_tokens: list[int] | None = None
+            target_distribution_precomputed = False
+            elapsed_target_distribution_eval = 0.0
+            started_eval = time.perf_counter()
+            if target_prefix_verify:
+                target_distribution_rows = min(
+                    int(verify_logits.shape[1]),
+                    target_distribution_rows_needed,
+                )
+                target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
+                started_distribution = time.perf_counter()
+                if _steer_active:
+                    # Steering on the target_prefix lane (Loop Guard + Thinking
+                    # Guard): the accepted token is always the pre-sampled target
+                    # id, so overlays must land on the pre-sample logits. Row r
+                    # conditions on the committed tokens plus the in-block draft
+                    # prefix before position r.
+                    _guarded_rows = []
+                    for _row_index in range(int(target_distribution_rows)):
+                        _row = target_distribution_logits[:, _row_index, :].reshape(-1)
+                        _row_overlay = _steer_overlay(
+                            [*tokens, *draft_tokens[:_row_index]]
                         )
-                    )
-                    a3b_rebase_state = None
+                        if _row_overlay:
+                            _row = apply_penalties_mlx(
+                                _row, None, penalty_overlay=_row_overlay
+                            )
+                        _guarded_rows.append(_row)
+                    target_distribution_logits = mx.stack(_guarded_rows, axis=0)[
+                        None, ...
+                    ]
+                # Every token this lane commits is one of these samples (a kept
+                # draft equals it, a correction and the bonus are it), so they
+                # take their key from the request's seeded generator, as the
+                # other lanes' host draws do: the seed then fixes the answer in
+                # any process (MLX seeds its own generator from the clock).
+                sampled_target_ids = sample_token_ids_from_mlx_logits(
+                    target_distribution_logits,
+                    sampler,
+                    key=device_sample_key(rng, sampler),
+                )
+                if a3b_target_prefix_route is not None and not a3b_k2:
+                    _eval(sampled_target_ids, device_draft_token)
+                    draft_token = int(np.asarray(device_draft_token).reshape(-1)[0])
+                    draft_tokens[0] = draft_token
+                    event["drafts"][0]["token"] = draft_token
                 else:
-                    event["verify_route"] = "a3b_m2"
-                    verify_logits, verify_hidden, a3b_primary_state = (
-                        a3b_target_prefix_route.verify_m2(verify_input_array)
+                    # k=2 (and non-compiled) already hold host-int draft tokens.
+                    _eval(sampled_target_ids)
+                target_prefix_tokens = [
+                    int(token) for token in np.asarray(sampled_target_ids).reshape(-1)
+                ]
+                elapsed_target_distribution_eval = (
+                    time.perf_counter() - started_distribution
+                )
+                target_distribution_materialized_rows += int(target_distribution_rows)
+                target_distribution_materialized_windows += 1
+                verify_target_distribution_time += elapsed_target_distribution_eval
+                target_distribution_precomputed = True
+                event["target_distribution_materialized"] = {
+                    "mode": "target_prefix",
+                    "exact": True,
+                    "p_q_residual": False,
+                    "rows": int(target_distribution_rows),
+                    "time_s": float(elapsed_target_distribution_eval),
+                    "top_k": int(sampler.top_k),
+                }
+                if defer_verify_hidden_eval:
+                    verify_eval_timings = {
+                        "verify_logits_eval_time_s": elapsed_target_distribution_eval,
+                        "verify_hidden_eval_time_s": 0.0,
+                        "verify_joint_eval_time_s": 0.0,
+                    }
+                    event["defer_verify_hidden_eval"] = {
+                        "mode": "target_prefix",
+                        "verify_hidden_mode": verify_hidden_mode,
+                        "rows": int(target_distribution_rows),
+                        "time_s": float(elapsed_target_distribution_eval),
+                    }
+                elif captures is not None:
+                    verify_eval_timings = _eval_verify_outputs(
+                        accept_logits, verify_hidden, captures
                     )
+                else:
+                    verify_eval_timings = _eval_verify_outputs(accept_logits, verify_hidden)
             elif (
-                qwen4_fixed_m4_compiled_verify
-                and compiled_verify_bank is not None
-                and compiled_verify_bank.supports_fixed_verify_width(
-                    verified_token_count
+                defer_verify_hidden_eval
+                and sampler.temperature > 0
+                and not lazy_target_distributions
+                and not _steer_active
+                and (
+                    _batch_target_arrays_enabled() or _batch_target_distributions_enabled()
                 )
             ):
-                verify_logits, verify_hidden, captures = (
-                    compiled_verify_bank.forward_fixed_m4(
-                        verify_input_array,
-                        host_input_ids=verify_input,
-                        completion_tokens=tokens,
-                        committed_count=len(tokens) - 1,
-                        cache=cache,
-                        return_hidden=True,
-                        hidden_variant=base_hidden_variant,
+                target_distribution_rows = min(
+                    int(verify_logits.shape[1]),
+                    target_distribution_rows_needed,
+                )
+                target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
+                started_distribution = time.perf_counter()
+                if _batch_target_arrays_enabled():
+                    target_distribution_batch = _batched_distributions_from_mlx_logits(
+                        target_distribution_logits,
+                        sampler,
                     )
-                )
-                event["verify_route"] = (
-                    compiled_verify_bank.last_dispatch_route("compiled_bank_m4")
-                )
-            elif compiled_verify_bank is not None:
-                # Replace only the target forward. target_prefix keeps its
-                # authoritative snapshot/trim, pre-sampling, and correction
-                # forward; captures here must not change its commit semantics.
-                verify_logits, verify_hidden, _compiled_captures = (
-                    compiled_verify_bank.forward_ar_capture(
-                        verify_input_array,
-                        cache=cache,
-                        return_hidden=True,
-                        hidden_variant=base_hidden_variant,
-                        committed_count=len(tokens) - 1,
+                else:
+                    target_distributions = _distributions_from_mlx_logits(
+                        target_distribution_logits,
+                        sampler,
                     )
+                elapsed_target_distribution_eval = (
+                    time.perf_counter() - started_distribution
                 )
-                event["verify_route"] = (
-                    compiled_verify_bank.last_dispatch_route("compiled_bank_tp")
-                )
-            elif graphbank is not None:
-                event["verify_route"] = "graphbank_plain"
-                verify_logits, verify_hidden = graphbank.forward_ar(
-                    verify_input_array,
-                    cache=cache,
-                    return_hidden=True,
-                    hidden_variant=base_hidden_variant,
-                )
-            else:
-                event["verify_route"] = "eager_plain"
-                verify_logits, verify_hidden = rt.forward_ar(
-                    verify_input_array,
-                    cache=cache,
-                    return_hidden=True,
-                    hidden_variant=base_hidden_variant,
-                )
-        elapsed_verify_forward = time.perf_counter() - started_forward
-        verify_forward_time += elapsed_verify_forward
-        _add_timing(event, "verify_forward", elapsed_verify_forward)
-        # The rows the window is verified and sampled against. Under a grammar
-        # constraint each is masked at its own grammar position (as the AR lane
-        # masks each step), so acceptance, residual corrections and the
-        # pre-computed bonus distributions draw from the masked target law at
-        # every drafted position. The mask lives only in this copy:
-        # verify_logits stays the model's raw output, because its rows become
-        # the row kept for the next cycle, the repair rows and the final state
-        # the session bank stores, and one request's grammar must never reach
-        # another request that restores that state.
-        accept_logits = verify_logits
-        if constraint is not None:
-            started_window_mask = time.perf_counter()
-            accept_logits = constraint.mask_window_logits(
-                verify_logits, draft_tokens[: max(0, int(verified_token_count) - 1)]
-            )
-            _add_timing(
-                event,
-                "constraint_window_mask",
-                time.perf_counter() - started_window_mask,
-            )
-        target_distribution_batch = None
-        target_distributions = None
-        target_prefix_tokens: list[int] | None = None
-        target_distribution_precomputed = False
-        elapsed_target_distribution_eval = 0.0
-        started_eval = time.perf_counter()
-        if target_prefix_verify:
-            target_distribution_rows = min(
-                int(verify_logits.shape[1]),
-                target_distribution_rows_needed,
-            )
-            target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
-            started_distribution = time.perf_counter()
-            if _steer_active:
-                # Steering on the target_prefix lane (Loop Guard + Thinking
-                # Guard): the accepted token is always the pre-sampled target
-                # id, so overlays must land on the pre-sample logits. Row r
-                # conditions on the committed tokens plus the in-block draft
-                # prefix before position r.
-                _guarded_rows = []
-                for _row_index in range(int(target_distribution_rows)):
-                    _row = target_distribution_logits[:, _row_index, :].reshape(-1)
-                    _row_overlay = _steer_overlay(
-                        [*tokens, *draft_tokens[:_row_index]]
-                    )
-                    if _row_overlay:
-                        _row = apply_penalties_mlx(
-                            _row, None, penalty_overlay=_row_overlay
-                        )
-                    _guarded_rows.append(_row)
-                target_distribution_logits = mx.stack(_guarded_rows, axis=0)[
-                    None, ...
-                ]
-            # Every token this lane commits is one of these samples (a kept
-            # draft equals it, a correction and the bonus are it), so they
-            # take their key from the request's seeded generator, as the
-            # other lanes' host draws do: the seed then fixes the answer in
-            # any process (MLX seeds its own generator from the clock).
-            sampled_target_ids = sample_token_ids_from_mlx_logits(
-                target_distribution_logits,
-                sampler,
-                key=device_sample_key(rng, sampler),
-            )
-            if a3b_target_prefix_route is not None and not a3b_k2:
-                _eval(sampled_target_ids, device_draft_token)
-                draft_token = int(np.asarray(device_draft_token).reshape(-1)[0])
-                draft_tokens[0] = draft_token
-                event["drafts"][0]["token"] = draft_token
-            else:
-                # k=2 (and non-compiled) already hold host-int draft tokens.
-                _eval(sampled_target_ids)
-            target_prefix_tokens = [
-                int(token) for token in np.asarray(sampled_target_ids).reshape(-1)
-            ]
-            elapsed_target_distribution_eval = (
-                time.perf_counter() - started_distribution
-            )
-            target_distribution_materialized_rows += int(target_distribution_rows)
-            target_distribution_materialized_windows += 1
-            verify_target_distribution_time += elapsed_target_distribution_eval
-            target_distribution_precomputed = True
-            event["target_distribution_materialized"] = {
-                "mode": "target_prefix",
-                "exact": True,
-                "p_q_residual": False,
-                "rows": int(target_distribution_rows),
-                "time_s": float(elapsed_target_distribution_eval),
-                "top_k": int(sampler.top_k),
-            }
-            if defer_verify_hidden_eval:
+                target_distribution_materialized_rows += int(target_distribution_rows)
+                target_distribution_materialized_windows += 1
                 verify_eval_timings = {
                     "verify_logits_eval_time_s": elapsed_target_distribution_eval,
                     "verify_hidden_eval_time_s": 0.0,
                     "verify_joint_eval_time_s": 0.0,
                 }
+                verify_target_distribution_time += elapsed_target_distribution_eval
+                target_distribution_precomputed = True
                 event["defer_verify_hidden_eval"] = {
-                    "mode": "target_prefix",
+                    "mode": "target_distribution_first",
                     "verify_hidden_mode": verify_hidden_mode,
+                    "batch_target_arrays": bool(_batch_target_arrays_enabled()),
+                    "batch_target_distributions": bool(
+                        _batch_target_distributions_enabled()
+                    ),
                     "rows": int(target_distribution_rows),
                     "time_s": float(elapsed_target_distribution_eval),
                 }
@@ -16020,65 +16088,12 @@ def generate_mtpk(
                 )
             else:
                 verify_eval_timings = _eval_verify_outputs(accept_logits, verify_hidden)
-        elif (
-            defer_verify_hidden_eval
-            and sampler.temperature > 0
-            and not lazy_target_distributions
-            and not _steer_active
-            and (
-                _batch_target_arrays_enabled() or _batch_target_distributions_enabled()
-            )
-        ):
-            target_distribution_rows = min(
-                int(verify_logits.shape[1]),
-                target_distribution_rows_needed,
-            )
-            target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
-            started_distribution = time.perf_counter()
-            if _batch_target_arrays_enabled():
-                target_distribution_batch = _batched_distributions_from_mlx_logits(
-                    target_distribution_logits,
-                    sampler,
-                )
-            else:
-                target_distributions = _distributions_from_mlx_logits(
-                    target_distribution_logits,
-                    sampler,
-                )
-            elapsed_target_distribution_eval = (
-                time.perf_counter() - started_distribution
-            )
-            target_distribution_materialized_rows += int(target_distribution_rows)
-            target_distribution_materialized_windows += 1
-            verify_eval_timings = {
-                "verify_logits_eval_time_s": elapsed_target_distribution_eval,
-                "verify_hidden_eval_time_s": 0.0,
-                "verify_joint_eval_time_s": 0.0,
-            }
-            verify_target_distribution_time += elapsed_target_distribution_eval
-            target_distribution_precomputed = True
-            event["defer_verify_hidden_eval"] = {
-                "mode": "target_distribution_first",
-                "verify_hidden_mode": verify_hidden_mode,
-                "batch_target_arrays": bool(_batch_target_arrays_enabled()),
-                "batch_target_distributions": bool(
-                    _batch_target_distributions_enabled()
-                ),
-                "rows": int(target_distribution_rows),
-                "time_s": float(elapsed_target_distribution_eval),
-            }
-        elif captures is not None:
-            verify_eval_timings = _eval_verify_outputs(
-                accept_logits, verify_hidden, captures
-            )
-        else:
-            verify_eval_timings = _eval_verify_outputs(accept_logits, verify_hidden)
-        elapsed_verify_eval = time.perf_counter() - started_eval
-        # F3: the verify outputs are on the host, the round interval ends.  An
-        # exception before here leaves it open, and the owner loop finishes it
-        # (clpc.leave at the end of each work item).
-        if clpc_deadline:
-            _clpc.verify_end(clpc_deadline)
+            elapsed_verify_eval = time.perf_counter() - started_eval
+        finally:
+            # F3: the verify outputs are on the host (or the round raised),
+            # the round interval ends.  Flag off: one int test.
+            if clpc_deadline:
+                _clpc.verify_end(clpc_deadline)
         eval_attributed = sum(float(value) for value in verify_eval_timings.values())
         elapsed_verify_eval_unattributed = max(
             0.0, elapsed_verify_eval - eval_attributed
