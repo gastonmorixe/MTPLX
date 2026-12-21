@@ -37,11 +37,11 @@ _GREEDY = 8
 _SCALE_SEED = 7
 
 
-def _prod_args() -> TextArgs:
+def _prod_args(num_attention_heads: int = 24) -> TextArgs:
     return TextArgs(
         hidden_size=_HIDDEN,
         num_hidden_layers=1,
-        num_attention_heads=24,
+        num_attention_heads=num_attention_heads,
         num_key_value_heads=2,
         head_dim=256,
         vocab_size=_VOCAB,
@@ -92,10 +92,13 @@ def _run_arm(layer, embed, lm_head, prompt, *, phase_prefill="prefill"):
     return tokens, dict(qwen4_exp.qsa_prefill_engagement())
 
 
-def test_greedy_tokens_match_across_direct_gather_dense(native_lane, monkeypatch):
+@pytest.mark.parametrize("num_attention_heads", [16, 24], ids=["gqa8", "gqa12"])
+def test_greedy_tokens_match_across_direct_gather_dense(
+    native_lane, monkeypatch, num_attention_heads
+):
     mx.set_default_device(mx.gpu)
     mx.random.seed(_SCALE_SEED)
-    args = _prod_args()
+    args = _prod_args(num_attention_heads=num_attention_heads)
     layer = Attention(args)
     embed = nn.Embedding(_VOCAB, _HIDDEN)
     lm_head = nn.Linear(_HIDDEN, _VOCAB, bias=False)

@@ -186,8 +186,9 @@ def test_wrapper_support_check_mirrors_the_cpp_unsupported_clauses():
     for clause in (
         "queries.ndim != 4",
         "_SUPPORTED_DTYPES",
+        "_SUPPORTED_Q_HEADS",
         "keys.dtype != queries.dtype",
-        "(_BATCH, _Q_HEADS, _HEAD_DIM)",
+        "(_BATCH, _HEAD_DIM)",
         "(_BATCH, _KV_HEADS, _HEAD_DIM)",
         "_last_dim_contiguous",
         "pos_start_i < 0",
@@ -299,13 +300,17 @@ def test_only_the_packaged_specialization_is_instantiated():
         line for line in metal.splitlines() if line.startswith("instantiate_")
     ]
     assert instantiations == [
-        "instantiate_qwen4_sparse_gqa(float16, half, 64, 64);",
-        "instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 64, 64);",
+        "instantiate_qwen4_sparse_gqa(float16, half, 64, 64, 12, 16, 2);",
+        "instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 64, 64, 12, 16, 2);",
+        "instantiate_qwen4_sparse_gqa(float16, half, 64, 64, 8, 8, 1);",
+        "instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 64, 64, 8, 8, 1);",
+        "instantiate_qwen4_sparse_gqa(float16, half, 64, 64, 8, 16, 2);",
+        "instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 64, 64, 8, 16, 2);",
     ]
 
 
 def test_threadgroup_ceiling_is_asserted_at_compile_time():
-    """Issue #400: M2/M3 cap some kernels at 896 threads, not 1024. WM is
+    """Issue #400: M2/M3 cap some kernels at 896 threads, not 1024. Max WM is
     fixed at 2 (64 threads) — a future retune must re-open this deliberately
     rather than produce an unlaunchable pipeline."""
 
@@ -314,8 +319,8 @@ def test_threadgroup_ceiling_is_asserted_at_compile_time():
     )
     cpp = (EXT_DIR / "qwen4_qsa_sparse_gqa.cpp").read_text(encoding="utf-8")
     assert "static_assert(WM * 32 <= 896" in header
-    assert "static_assert(wm * 32 <= 896" in cpp
-    assert "constexpr int wm = 2;" in cpp
+    assert "static_assert(kMaxWm * 32 <= 896" in cpp
+    assert "constexpr int kMaxWm = 2;" in cpp
     # WM must not become a Python tuning knob: it is part of the compiled
     # kernel name and its MMA layout.
     assert "WM" not in WRAPPER_TEXT
@@ -492,18 +497,19 @@ def test_a_failed_pipeline_proof_disables_the_lane_process_wide():
 
 
 def test_the_pipeline_proof_is_tracked_per_query_dtype():
-    """The Metal kernel name embeds the query dtype, so one bfloat16 proof
-    never licenses the float16 specialization."""
+    """The Metal kernel name embeds both query dtype and GQA factor, so one
+    bfloat16/24-head proof never licenses float16 or 16-head specializations."""
 
     assert "_PIPELINE_PROVEN_DTYPES" in WRAPPER_TEXT
     ready = _wrapper_function_body("qsa_prefill_direct_ready")
     assert "_prove_all_pipelines()" in ready
     prove_all = _wrapper_function_body("_prove_all_pipelines")
     assert "_SUPPORTED_DTYPES" in prove_all
-    # The first-dispatch proof takes the dtype it is proving, so a float16
-    # first call cannot ride a bfloat16 PROVEN flag.
-    assert "def _prove_first_dispatch(out: mx.array, *, dtype: mx.Dtype)" in WRAPPER_TEXT
-    assert "_prove_first_dispatch(out, dtype=queries.dtype)" in WRAPPER_TEXT
+    assert "_SUPPORTED_Q_HEADS" in prove_all
+    # The first-dispatch proof takes both dtype and q_heads, so a float16 or
+    # 16-head first call cannot ride a bfloat16/24-head PROVEN flag.
+    assert "q_heads: int = _Q_HEADS" in _wrapper_function_source("_prove_first_dispatch")
+    assert "dtype=queries.dtype, q_heads=int(queries.shape[1])" in WRAPPER_TEXT
 
 
 def test_failed_is_terminal_and_the_first_proof_is_serialized():

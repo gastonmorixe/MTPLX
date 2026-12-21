@@ -16,6 +16,7 @@
 
 #include "qwen4_qsa_sparse_gqa.h"
 
+#include <cstdlib>
 #include <dlfcn.h>
 #include <filesystem>
 #include <sstream>
@@ -49,6 +50,14 @@ std::string current_binary_dir() {
 }
 
 bool last_dim_contiguous(const array &arr) { return arr.strides(-1) == 1; }
+
+int select_gqa8_wm() {
+  const char *raw = std::getenv("MTPLX_QSA_GQA8_WM");
+  if (raw != nullptr && raw[0] == '1' && raw[1] == '\0') {
+    return 1;
+  }
+  return 2;
+}
 
 struct Qwen4QSASparseGQAParams {
   int B;
@@ -95,7 +104,8 @@ public:
       return true;
     }
     if (q.shape(0) != 1 || k.shape(0) != 1 || v.shape(0) != 1 ||
-        selected.shape(0) != 1 || q.shape(1) != 24 || k.shape(1) != 2 ||
+        selected.shape(0) != 1 ||
+        (q.shape(1) != 16 && q.shape(1) != 24) || k.shape(1) != 2 ||
         v.shape(1) != 2 || q.shape(3) != 256 || k.shape(3) != 256 ||
         v.shape(3) != 256 || k.shape(2) != v.shape(2) || q.shape(2) <= 0 ||
         selected.shape(1) != 1 || selected.shape(2) != q.shape(2) ||
@@ -140,18 +150,20 @@ public:
     const auto &selected = inputs[3];
     auto &out = outputs[0];
 
-    constexpr int gqa = 12;
+    const int q_heads = q.shape(1);
+    const int gqa = q_heads / 2;
     constexpr int dim = 256;
-    constexpr int wm = 2;
-    constexpr int hpad = 16;
+    constexpr int kMaxWm = 2;
     // Mirrors the in-kernel assert: the launch below is (32, wm, 1) threads.
-    static_assert(wm * 32 <= 896,
+    static_assert(kMaxWm * 32 <= 896,
                   "Threadgroup exceeds the M2/M3 896-thread ceiling.");
+    const int wm = (gqa == 8) ? select_gqa8_wm() : 2;
+    const int hpad = (wm == 1) ? 8 : 16;
 
     out.set_data(allocator::malloc(out.nbytes()));
     Qwen4QSASparseGQAParams params{
         /* int B = */ 1,
-        /* int q_heads = */ 24,
+        /* int q_heads = */ q_heads,
         /* int kv_heads = */ 2,
         /* int qL = */ q.shape(2),
         /* int kL = */ k.shape(2),
@@ -218,7 +230,7 @@ array qwen4_qsa_sparse_gqa_attention(const array &queries, const array &keys,
           dimension_tile, stream)) {
     std::ostringstream msg;
     msg << "[mtplx_qsa_kernels.qwen4_qsa_sparse_gqa_attention] expected "
-        << "q=[1,24,M,256], k/v=[1,2,K,256], uint32 selected blocks="
+        << "q=[1,16|24,M,256], k/v=[1,2,K,256], uint32 selected blocks="
         << "[1,1,M,512], q_offset>=0 with q_offset+M==K (the logical cache "
         << "prefix, so Q is the suffix ending at the frontier), "
         << "scale==0.0625, (BK,DC)==(64,64); got " << queries.shape() << ", "

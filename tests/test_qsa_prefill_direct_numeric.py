@@ -50,9 +50,9 @@ def _selection(pos_start: int, rows: int):
     return mx.array(ids, dtype=mx.int32), mx.array(valid, dtype=mx.bool_)
 
 
-def _random_qkv(dtype, *, rows: int, total: int, seed: int):
+def _random_qkv(dtype, *, rows: int, total: int, seed: int, q_heads: int = 24):
     mx.random.seed(seed)
-    q = mx.random.normal((1, 24, rows, 256)).astype(dtype)
+    q = mx.random.normal((1, q_heads, rows, 256)).astype(dtype)
     k = mx.random.normal((1, 2, total, 256)).astype(dtype)
     v = mx.random.normal((1, 2, total, 256)).astype(dtype)
     return q, k, v
@@ -68,9 +68,9 @@ def native_lane():
     return info
 
 
-def _parity(dtype, *, total: int, rows: int, seed: int, bound: float):
+def _parity(dtype, *, total: int, rows: int, seed: int, bound: float, q_heads: int = 24):
     pos_start = total - rows
-    q, k, v = _random_qkv(dtype, rows=rows, total=total, seed=seed)
+    q, k, v = _random_qkv(dtype, rows=rows, total=total, seed=seed, q_heads=q_heads)
     ids, valid = _selection(pos_start, rows)
     got = direct.qsa_prefill_direct(
         q,
@@ -113,15 +113,31 @@ def test_build_receipt_matches_runtime_mlx(native_lane):
     assert native_lane["imported_mlx"] == mx.__version__
 
 
+@pytest.mark.parametrize("q_heads", [16, 24], ids=["gqa8", "gqa12"])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
-def test_long_prefix_parity_vs_gather(native_lane, dtype):
+def test_long_prefix_parity_vs_gather(native_lane, dtype, q_heads):
     """Production suffix just past the dense/sparse boundary."""
 
     max_err, argmax_match, *_ = _parity(
-        dtype, total=2056, rows=8, seed=121, bound=_NORMAL_BOUND
+        dtype, total=2056, rows=8, seed=121, bound=_NORMAL_BOUND, q_heads=q_heads
     )
-    print(f"long_prefix {dtype} max_err={max_err:.6g} argmax_match={argmax_match:.4f}")
-    assert max_err <= _NORMAL_BOUND, (max_err, argmax_match)
+    print(
+        f"long_prefix {dtype} q_heads={q_heads} max_err={max_err:.6g} "
+        f"argmax_match={argmax_match:.4f}"
+    )
+    assert max_err <= _NORMAL_BOUND, (q_heads, max_err, argmax_match)
+
+
+@pytest.mark.parametrize("wm", ["1", "2"], ids=["wm1", "wm2"])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+def test_gqa8_wm_variants_parity_vs_gather(native_lane, monkeypatch, dtype, wm):
+    """Both GQA=8 WM=1 and WM=2 specializations match gather within 5e-3."""
+
+    monkeypatch.setenv("MTPLX_QSA_GQA8_WM", wm)
+    max_err, argmax_match, *_ = _parity(
+        dtype, total=2056, rows=8, seed=212, bound=_NORMAL_BOUND, q_heads=16
+    )
+    assert max_err <= _NORMAL_BOUND, (wm, dtype, max_err, argmax_match)
 
 
 @pytest.mark.parametrize("remainder", [0, 1, 2, 3])

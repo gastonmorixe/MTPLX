@@ -48,6 +48,7 @@ class _FakeExt:
         self.calls.append(
             dict(
                 q_dtype=q.dtype,
+                q_heads=int(q.shape[1]),
                 selected_shape=tuple(selected.shape),
                 selected_dtype=selected.dtype,
                 scale=scale,
@@ -69,8 +70,8 @@ class _FakeExt:
         ).astype(q.dtype)
 
 
-def _inputs(dtype=mx.bfloat16, *, rows=_ROWS, total=_TOTAL):
-    q = mx.zeros((1, 24, rows, 256), dtype=dtype)
+def _inputs(dtype=mx.bfloat16, *, rows=_ROWS, total=_TOTAL, q_heads=24):
+    q = mx.zeros((1, q_heads, rows, 256), dtype=dtype)
     k = mx.zeros((1, 2, total, 256), dtype=dtype)
     v = mx.zeros((1, 2, total, 256), dtype=dtype)
     ids, valid = _selection(total - rows, rows)
@@ -238,7 +239,7 @@ def _violations():
     fp16_q = mx.zeros((1, 24, _ROWS, 256), dtype=mx.float16)
     cases = {
         "batch": dict(queries=mx.zeros((2, 24, _ROWS, 256), dtype=mx.bfloat16)),
-        "query_heads": dict(queries=mx.zeros((1, 16, _ROWS, 256), dtype=mx.bfloat16)),
+        "query_heads": dict(queries=mx.zeros((1, 12, _ROWS, 256), dtype=mx.bfloat16)),
         "head_dim": dict(queries=mx.zeros((1, 24, _ROWS, 128), dtype=mx.bfloat16)),
         "rank": dict(queries=mx.zeros((24, _ROWS, 256), dtype=mx.bfloat16)),
         "kv_heads": dict(keys=mx.zeros((1, 4, _TOTAL, 256), dtype=mx.bfloat16)),
@@ -310,6 +311,19 @@ def test_cpu_device_fails_closed(monkeypatch):
     monkeypatch.setattr(direct, "_on_metal_device", lambda: False)
     q, k, v, ids, valid = _inputs()
     assert direct.qsa_prefill_direct_supported(q, k, v, ids, valid, **_kwargs()) is False
+
+
+@pytest.mark.parametrize("q_heads", [16, 24])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16], ids=["fp16", "bf16"])
+def test_supported_q_heads_and_dtypes_dispatch(ext, q_heads, dtype):
+    q, k, v, ids, valid = _inputs(dtype=dtype, q_heads=q_heads)
+    assert direct.qsa_prefill_direct_supported(q, k, v, ids, valid, **_kwargs()) is True
+    out = direct.qsa_prefill_direct(q, k, v, ids, valid, **_kwargs())
+    assert tuple(out.shape) == (1, q_heads, _ROWS, 256)
+    assert out.dtype == dtype
+    assert len(ext.calls) == 1
+    assert ext.calls[0]["q_heads"] == q_heads
+    assert ext.calls[0]["q_dtype"] == dtype
 
 
 def test_float16_is_supported_alongside_bfloat16(ext):
@@ -583,15 +597,20 @@ def test_failed_first_dispatch_eval_also_retires_the_lane(ext, monkeypatch):
 
 def test_a_proven_pipeline_is_only_proved_once(ext):
     """ready() proves a real loaded extension the first time it is asked —
-    once per packaged dtype specialization, because the Metal kernel name
-    embeds the query dtype. Afterwards it is a pure state read, not a
-    dispatch per request."""
+    once per packaged (dtype, q_heads) specialization, because the Metal kernel
+    name embeds both. Afterwards it is a pure state read, not a dispatch per
+    request."""
 
+    expected = {
+        (dtype, q_heads)
+        for dtype in direct._SUPPORTED_DTYPES
+        for q_heads in direct._SUPPORTED_Q_HEADS
+    }
     assert direct.qsa_prefill_direct_ready() is True
-    assert len(ext.calls) == len(direct._SUPPORTED_DTYPES)
-    assert {call["q_dtype"] for call in ext.calls} == set(direct._SUPPORTED_DTYPES)
+    assert len(ext.calls) == len(expected)
+    assert {(call["q_dtype"], call["q_heads"]) for call in ext.calls} == expected
     assert direct.qsa_prefill_direct_ready() is True
-    assert len(ext.calls) == len(direct._SUPPORTED_DTYPES)
+    assert len(ext.calls) == len(expected)
 
 
 def _dtype_gated_ext(ext, monkeypatch, *, broken):
