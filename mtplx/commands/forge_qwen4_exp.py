@@ -1017,7 +1017,11 @@ def run_lane(
     has_ngram = ngram_layer(_load_json(source / "config.json")) is not None
     if has_ngram:
         progress("convert", 0.0, "ngram_sidecar", False)
-        reuse = reuse_ngram_path or (Path(recipe["reuse_ngram_path"]) if recipe.get("reuse_ngram_path") else None)
+        reuse = (
+            reuse_ngram_path
+            or (Path(recipe["reuse_ngram_path"]) if recipe.get("reuse_ngram_path") else None)
+            or (Path(os.environ["MTPLX_FORGE_REUSE_NGRAM"]) if os.environ.get("MTPLX_FORGE_REUSE_NGRAM") else None)
+        )
         if reuse is not None and reuse.is_file():
             report["ngram"] = _clone_ngram_sidecar(
                 reuse,
@@ -1046,26 +1050,40 @@ def run_lane(
             *[o for o in body_recipe["module_overrides"] if isinstance(o, dict)],
             *[{"suffix": s, "bits": 8, "group_size": 64} for s in QSA_PROJ_SUFFIXES],
         ]
-    report["body"] = convert_body(
-        source,
-        destination,
-        recipe=body_recipe,
-        body_bits=params["body_bits"],
-        body_group=params["body_group"],
-        body_mode=resolved_mode,
-        progress=progress,
-        target_dtype=resolved_dtype,
-    )
-    progress("convert", 0.97, "extract_mtp", False)
-    report["mtp"] = write_mtp_sidecar(
-        source,
-        destination,
-        mtp_bits=params["mtp_bits"],
-        mtp_group=params["mtp_group"],
-        qsa_8bit=qsa_8bit,
-        overrides=head_overrides(recipe),
-        target_dtype=resolved_dtype,
-    )
+    use_cpu_body = os.environ.get("MTPLX_FORGE_CPU_BODY") == "1"
+    prev_device = None
+    if use_cpu_body:
+        import mlx.core as mx
+
+        prev_device = mx.default_device()
+        mx.set_default_device(mx.cpu)
+        _log("body and MTP quantization device: cpu (MTPLX_FORGE_CPU_BODY=1)")
+    try:
+        report["body"] = convert_body(
+            source,
+            destination,
+            recipe=body_recipe,
+            body_bits=params["body_bits"],
+            body_group=params["body_group"],
+            body_mode=resolved_mode,
+            progress=progress,
+            target_dtype=resolved_dtype,
+        )
+        progress("convert", 0.97, "extract_mtp", False)
+        report["mtp"] = write_mtp_sidecar(
+            source,
+            destination,
+            mtp_bits=params["mtp_bits"],
+            mtp_group=params["mtp_group"],
+            qsa_8bit=qsa_8bit,
+            overrides=head_overrides(recipe),
+            target_dtype=resolved_dtype,
+        )
+    finally:
+        if prev_device is not None:
+            import mlx.core as mx
+
+            mx.set_default_device(prev_device)
     config_path = destination / "config.json"
     config = _load_json(config_path)
     if resolved_dtype == "fp16":
