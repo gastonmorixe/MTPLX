@@ -1348,6 +1348,10 @@ def device_route(architecture: Optional[str]) -> tuple[bool, str]:
     if match is None:
         return False, f"unparsed GPU architecture {architecture!r}"
     generation, klass = int(match.group(1)), match.group(2)
+    if os.environ.get("MTPLX_PROBE_FORCE_HC_VERIFY_READ", "").strip() == "1" and klass in {"g", "s", "d"}:
+        # OP2 probe only: skip the generation and Ultra rules. install() still proves the read.
+        print(f"[mtplx] OP2 probe: forced hyper-connection verify read route on {architecture}", flush=True)
+        return True, ""
     if generation < 15:
         return False, (
             f"{architecture}: MLX serves 2-15 row projections with a tiled "
