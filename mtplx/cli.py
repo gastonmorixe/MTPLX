@@ -4144,6 +4144,19 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     serve_p.add_argument(
+        "--log-io",
+        nargs="?",
+        const="pretty",
+        default=None,
+        choices=("pretty", "verbose", "json", "off"),
+        help=(
+            "Print full incoming requests (source metadata, params, tools, "
+            "messages) and full responses (reasoning, answer, tool calls) on "
+            "screen. Modes: pretty (default), verbose, json, off. "
+            "Env: MTPLX_LOG_IO."
+        ),
+    )
+    serve_p.add_argument(
         "--no-stats-footer",
         action="store_false",
         dest="stats_footer",
