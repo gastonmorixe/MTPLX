@@ -100,7 +100,7 @@ def build() -> Path:
 
     cmd = [
         "clang++",
-        "-std=c++17",
+        "-std=c++20",
         "-shared",
         "-fPIC",
         "-O2",

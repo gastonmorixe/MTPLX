@@ -517,7 +517,7 @@ class Engine {
   // The abandoned replay's program: its own buffers and kernels are in use
   // on the GPU until the command buffer has left it.
   std::vector<std::shared_ptr<Program>> parked_programs_;
-  std::vector<mx::allocator::Buffer> parked_fresh_;
+  std::vector<mx::allocator::Data> parked_fresh_;
   std::mutex mutex_;
   std::vector<mx::array> pins_;
   std::unordered_map<const void*, int> pin_by_buffer_;
@@ -527,7 +527,7 @@ class Engine {
   std::atomic<size_t> pool_slots_{0};
   uint64_t pool_generation_ = 1;
   std::vector<mx::array> held_;  // input handles kept for the length of a run
-  std::vector<mx::allocator::Buffer> fresh_;  // output buffers of the run in flight
+  std::vector<mx::allocator::Data> fresh_;  // output buffers of the run in flight
   std::vector<id<MTLFence>> fences_;  // reused by every run; grown on first need
   id null_encoder_ = nil;
   std::vector<StepTime> profile_;

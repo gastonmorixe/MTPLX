@@ -52,7 +52,7 @@ ROOT = HERE.parent
 # mlx.core and this module share MLX's array type through nanobind, which only
 # works when both were built with the same nanobind.  One entry per MLX the
 # package has pinned; the version is the one MLX's own build fetches.
-NANOBIND_FOR_MLX = {"0.32.2": "2.15.0"}
+NANOBIND_FOR_MLX = {"0.32.2": "2.15.0", "0.33.0": "3.1.0"}
 
 MODULE_NAME = re.compile(r"^_engine\.cpython-(3)(\d+)-darwin\.so$")
 MLX_LIBRARY_PATH = "@loader_path/../mlx/lib"

@@ -198,7 +198,7 @@ bool dtype_from_name(const std::string& name, mx::Dtype* out) {
 Program::~Program() {
   for (auto& buffer : owned) {
     if (buffer.ptr() != nullptr) {
-      mx::allocator::free(buffer);
+      mx::allocator::allocator().free(buffer);
     }
   }
 }
@@ -215,7 +215,7 @@ Engine::~Engine() {
   @autoreleasepool {
     for (auto& slot : pool_) {
       if (slot.buffer.ptr() != nullptr) {
-        mx::allocator::free(slot.buffer);
+        mx::allocator::allocator().free(slot.buffer);
       }
     }
     flight_ = Flight();
@@ -231,12 +231,12 @@ std::string Engine::init() {
     // MLX's device, taken from a buffer of MLX's own allocator: the engine
     // must bind MLX's buffers, so it has to be the same device object.
     try {
-      mx::allocator::Buffer probe = mx::allocator::malloc(64);
+      mx::allocator::Buffer probe = mx::allocator::allocator().malloc(64);
       if (probe.ptr() == nullptr) {
         return "no_metal_buffer";
       }
       device_ = metal_buffer(probe).device;
-      mx::allocator::free(probe);
+      mx::allocator::allocator().free(probe);
     } catch (const std::exception& error) {
       return std::string("mlx_allocator_failed: ") + error.what();
     }
@@ -293,11 +293,11 @@ bool Engine::reserve_temp(size_t index, uint64_t bytes) {
   ++pool_generation_;
   if (slot.buffer.ptr() != nullptr) {
     pool_bytes_.fetch_sub(slot.length, std::memory_order_relaxed);
-    mx::allocator::free(slot.buffer);
+    mx::allocator::allocator().free(slot.buffer);
     slot.buffer = mx::allocator::Buffer{nullptr};
     slot.length = 0;
   }
-  slot.buffer = mx::allocator::malloc(bytes);
+  slot.buffer = mx::allocator::allocator().malloc(bytes);
   if (slot.buffer.ptr() == nullptr) {
     return false;
   }
@@ -316,7 +316,7 @@ uint64_t Engine::release_idle_temporaries() {
   ++pool_generation_;
   for (auto& slot : pool_) {
     if (slot.buffer.ptr() != nullptr) {
-      mx::allocator::free(slot.buffer);
+      mx::allocator::allocator().free(slot.buffer);
     }
   }
   pool_.clear();
@@ -429,7 +429,7 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
             *error = "bytes_longer_than_buffer";
             return nullptr;
           }
-          mx::allocator::Buffer made = mx::allocator::malloc(buffer.nbytes);
+          mx::allocator::Buffer made = mx::allocator::allocator().malloc(buffer.nbytes);
           if (made.ptr() == nullptr) {
             *error = "allocation_failed";
             return nullptr;
@@ -584,7 +584,7 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
   // The inline constants as one buffer.
   if (!program->bytes.empty()) {
     try {
-      mx::allocator::Buffer made = mx::allocator::malloc(program->bytes.size());
+      mx::allocator::Buffer made = mx::allocator::allocator().malloc(program->bytes.size());
       if (made.ptr() == nullptr) {
         *error = "allocation_failed";
         return nullptr;
@@ -1224,9 +1224,8 @@ std::string Engine::bind_run(
     }
     for (size_t k = 0; k < program.output_buffers.size(); ++k) {
       const int b = program.output_buffers[k];
-      mx::allocator::Buffer made = mx::allocator::malloc(program.fresh_bytes[k]);
-      fresh_.push_back(made);
-      program.table[(size_t)b] = metal_buffer(made);
+      fresh_.push_back(mx::allocator::malloc(program.fresh_bytes[k]));
+      program.table[(size_t)b] = metal_buffer(fresh_.back().buffer());
     }
     if (program.pool_generation != pool_generation_) {
       for (size_t b = 0; b < program.temp_slot.size(); ++b) {
@@ -1383,13 +1382,11 @@ std::string Engine::build_outputs(Program& program, std::vector<mx::array>* outp
       } else if (first_on[(size_t)spec.buffer] < 0) {
         const int which = fresh_of[(size_t)spec.buffer];
         out.set_data(
-            fresh_[(size_t)which],
+            std::move(fresh_[(size_t)which]),
             spec.data_size,
             spec.strides,
             unpack_flags(spec.flags),
-            spec.offset,
-            mx::allocator::free);
-        fresh_[(size_t)which] = mx::allocator::Buffer{nullptr};
+            spec.offset);
         first_on[(size_t)spec.buffer] = (int)j;
       } else {
         const mx::array& owner = (*outputs)[base + (size_t)first_on[(size_t)spec.buffer]];
@@ -1411,11 +1408,6 @@ std::string Engine::build_outputs(Program& program, std::vector<mx::array>* outp
 
 void Engine::release_run(Program& program) {
   // Anything allocated for an output that no array took over goes back.
-  for (auto& buffer : fresh_) {
-    if (buffer.ptr() != nullptr) {
-      mx::allocator::free(buffer);
-    }
-  }
   fresh_.clear();
   held_.clear();
   for (int b : program.input_buffers) {
@@ -1772,9 +1764,8 @@ void Engine::abandon(id<MTLCommandBuffer> buffer, Program& program) {
   }
   held_.clear();
   for (auto& made : fresh_) {
-    if (made.ptr() != nullptr) {
-      parked_fresh_.push_back(made);
-      made = mx::allocator::Buffer{nullptr};
+    if (made.buffer().ptr() != nullptr) {
+      parked_fresh_.push_back(std::move(made));
     }
   }
   count_refusal("timeout");
@@ -1783,9 +1774,6 @@ void Engine::abandon(id<MTLCommandBuffer> buffer, Program& program) {
 bool Engine::recovered() {
   if (stuck_buffer_ != nil && stuck_buffer_.status < MTLCommandBufferStatusCompleted) {
     return false;
-  }
-  for (auto& made : parked_fresh_) {
-    mx::allocator::free(made);
   }
   parked_fresh_.clear();
   parked_held_.clear();
@@ -1812,16 +1800,16 @@ mx::array Engine::copy_layout(const mx::array& source, uint64_t min_length, uint
   // The caller has made sure nothing is still writing the source.
   id<MTLBuffer> from = metal_buffer(source.buffer());
   const size_t length = (size_t)from.length;
-  mx::allocator::Buffer made =
+  mx::allocator::Data made =
       mx::allocator::malloc(std::max<size_t>((size_t)min_length, (size_t)pad + length));
-  if (made.ptr() == nullptr) {
+  if (made.buffer().ptr() == nullptr) {
     throw std::runtime_error("allocation_failed");
   }
-  std::memcpy(host_bytes(made) + pad, host_bytes(source.buffer()), length);
+  std::memcpy(host_bytes(made.buffer()) + pad, host_bytes(source.buffer()), length);
   mx::array out(source.shape(), source.dtype(), nullptr, {});
   out.set_data(
-      made, source.data_size(), source.strides(), source.flags(),
-      source.offset() + (int64_t)pad, mx::allocator::free);
+      std::move(made), source.data_size(), source.strides(), source.flags(),
+      source.offset() + (int64_t)pad);
   out.set_status(mx::array::Status::available);
   return out;
 }
