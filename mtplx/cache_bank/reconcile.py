@@ -29,8 +29,8 @@ read (when ``manifest_generation`` says the store changed) and against
 ``protected`` (the entry directory and blob digests of writes in flight,
 whose blobs are on disk before their manifest row is). A file this pass
 never saw cannot be deleted by it. Out of process (``mtplx gc``) there is
-no such coordination, which is why ``--apply`` refuses to run beside a
-live server unless forced.
+no such coordination, which is why ``--apply`` needs the store to itself
+(:func:`lock_store`) and refuses to run beside a live server unless forced.
 """
 
 from __future__ import annotations
@@ -48,6 +48,8 @@ from typing import Any
 
 DEFAULT_COLD_TIER_DIR = Path("~/.mtplx/session-bank").expanduser()
 MANIFEST_FILENAME = "manifest.sqlite"
+# Empty file in the store directory that carries the advisory lock below.
+STORE_LOCK_FILENAME = "store.lock"
 # The walk yields to the caller's foreground hook every this many files
 # (same cadence as the tier's blob writes).
 YIELD_EVERY_FILES = 4096
@@ -108,6 +110,36 @@ class ReconcileReport:
         return payload
 
 
+def lock_store(base_dir: Path | str, *, exclusive: bool) -> int | None:
+    """Take the store's advisory lock without waiting; close the fd to release.
+
+    Servers share it for as long as they run and ``mtplx gc --apply`` needs it
+    alone, so gc finds a live server whatever its port. The kernel drops it
+    with the process, a killed one included. Raises ``BlockingIOError`` when
+    the other side holds it; None when there is no store directory or its
+    filesystem has no locks, where the caller goes on as it did without them.
+    """
+    import fcntl
+
+    try:
+        fd = os.open(
+            Path(base_dir).expanduser() / STORE_LOCK_FILENAME,
+            os.O_RDWR | os.O_CREAT,
+            0o644,
+        )
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def _connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
@@ -152,6 +184,32 @@ def manifest_blob_hashes(
             on_yield()
         hashes.update(entry_blob_hashes(base_dir / rel))
     return hashes
+
+
+def manifest_blob_hashes_strict(
+    base_dir: Path, *, on_yield: Callable[[], None]
+) -> tuple[set[str], str | None]:
+    """``manifest_blob_hashes``, and the first live entry it cannot be sure of.
+
+    ``entry_blob_hashes`` reads "cannot tell" as "names none". Here a payload
+    that is unreadable or not valid ends the scan with its entry directory,
+    unless that entry left the manifest since it was listed.
+    """
+    hashes: set[str] = set()
+    for rel in manifest_entry_dirs(base_dir):
+        on_yield()
+        try:
+            text = (base_dir / rel / "payload.json").read_text(encoding="utf-8")
+            blobs = json.loads(text)["tensor_blobs"]
+            named = {str(blob["sha256"] or "") for blob in blobs.values()}
+            valid = "" not in named
+        except (OSError, ValueError, LookupError, TypeError, AttributeError):
+            valid = False
+        if valid:
+            hashes |= named
+        elif rel in manifest_entry_dirs(base_dir):
+            return hashes, rel
+    return hashes, None
 
 
 def manifest_sets(base_dir: Path) -> tuple[set[str], set[str]]:
@@ -244,10 +302,12 @@ class _Walk:
     # -- manifest -----------------------------------------------------------
 
     def read_manifest(self) -> None:
-        self.entry_dirs, self.blob_hashes = manifest_sets(self.base_dir)
-        self.report.entries = len(self.entry_dirs)
+        # The generation first: an entry installed while the payloads are read
+        # must look like a change, or its files look like garbage.
         if self.manifest_generation is not None:
             self.generation_seen = int(self.manifest_generation())
+        self.entry_dirs, self.blob_hashes = manifest_sets(self.base_dir)
+        self.report.entries = len(self.entry_dirs)
 
     def refresh_manifest_if_changed(self) -> None:
         if self.manifest_generation is None:

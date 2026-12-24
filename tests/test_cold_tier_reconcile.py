@@ -33,9 +33,11 @@ import time
 from pathlib import Path
 
 import pytest
+from test_cold_tier_age_limit import _blob, _seed
 
 from mtplx.cache_bank import SessionBankColdTier
 from mtplx.cache_bank import cold_tier as cold_tier_module
+from mtplx.cache_bank import reconcile as reconcile_module
 from mtplx.cache_bank.reconcile import (
     TEMP_GRACE_S,
     collect_garbage,
@@ -321,6 +323,34 @@ def test_a_row_committed_during_the_pass_keeps_the_blobs_it_names(tmp_path):
 
 
 # --- the cap prices the whole directory -----------------------------------
+
+
+def test_an_entry_installed_while_the_pass_reads_the_manifest_stays(
+    tmp_path, monkeypatch
+):
+    """The pass lists the rows, then reads their payloads. An entry installed
+    between the two is in neither set, so the generation must show the change."""
+    cold = _open(tmp_path)
+    try:
+        _seed(cold, "first", [_blob("first", 4096)])
+        late = _blob("late", 4096)
+        read_hashes = reconcile_module.entry_blob_hashes
+        installed: list[str] = []
+
+        def install_then_read(entry_dir):
+            if not installed:
+                installed.append(_seed(cold, "late", [late]))
+            return read_hashes(entry_dir)
+
+        monkeypatch.setattr(reconcile_module, "entry_blob_hashes", install_then_read)
+        assert cold._run_orphan_cleanup() is not None
+
+        entry_id = installed[0]
+        assert entry_id in {row["entry_id"] for row in _rows(cold)}
+        assert (cold.base_dir / "entries" / entry_id[:2] / entry_id).is_dir()
+        assert cold._blob_path(late[0]).exists()
+    finally:
+        cold.close()
 
 
 def test_cap_gate_prices_live_bytes_booked_under_an_evicted_entry(tmp_path):

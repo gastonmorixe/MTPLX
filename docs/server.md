@@ -221,6 +221,7 @@ stored once.
 | `--ssd-session-cache-max-size` | `100GB` (`32GB` on 64 GB Macs unless the disk has 150 GiB free, `24GB` on 32 GB, `16GB` on 16 GB) | Cap on the **whole** store directory as it sits on disk, orphaned files included. The effective cap is `min(this, free_disk / 4)`, and writes stop below 10 GiB free. When a write would take the store over the cap, garbage is reclaimed first and only then are the least recently used entries evicted. |
 | `MTPLX_SSD_WRITE_BUDGET_PER_HOUR` | `128G` | Rolling one-hour byte budget for SSD writes (SSD wear); writes beyond it are skipped for the hour. |
 | `MTPLX_SSD_WRITER_BACKLOG_BYTES` | `4G` | Bytes of encoded snapshots the writer may hold in RAM while waiting to write; larger single entries stream to disk instead. |
+| `MTPLX_SSD_SESSION_CACHE_MAX_AGE_S` | off (`0`) | Age limit in seconds. An entry not used for longer is removed when the server starts, or by a background pass every 10 minutes. Until that pass it can still be restored, and a restore renews it. Blobs that other entries share stay. While the `payload.json` of any entry cannot be read, the age limit removes nothing, and the log names the entry. It works again when that file is repaired or the size limit has evicted that entry. If the read fails only after entries were removed, their remaining blobs stay for a later orphan cleanup. `/health` shows `max_age_s` and `entries_expired`. |
 | `MTPLX_SSD_READ_THREADS` | `8` | Threads that read a restore's blobs in parallel (1 to 64); each tensor's blocks land in one reused buffer. |
 | `MTPLX_SSD_NOCACHE` | `write` | macOS: which SSD cache blob I/O uses `F_NOCACHE`, so it does not also fill the file cache that shares memory with the model: `write` (default), `read`, `all` (`1`) or `off` (`0`). Reads stay cached by default: they are faster with the cache's read-ahead. |
 
@@ -233,7 +234,19 @@ prints one `mtplx_ssd_session_cache_reconcile` line to the daemon log with
 what it reclaimed and what the store holds. The same pass runs whenever a
 write finds the store over its cap. `/health` reports the store under
 `ssd_session_cache` (`entries`, `managed_disk_bytes`, `orphan_disk_bytes`,
-`orphan_cleanup_runs`, `startup_reconcile`).
+`orphan_cleanup_runs`, `startup_reconcile`). `live_file_bytes` is what the
+live entries hold. `shared_live_file_bytes` is the part of it that was written
+by an entry since removed: other entries still use it, so it is not garbage.
+Both come from the last walk of the store.
+
+**Known limit.** When an evicted entry shares blobs with a live one, the size
+count can be too low until the next walk of the store, because the shared
+blobs stay on disk. The store can be over its cap for that time.
+
+**One writer per store.** Give each server its own `--ssd-session-cache-dir`.
+Two servers can open the same directory, but neither sees the other's writes
+in flight: one can delete a blob that the other has just reused, and that
+entry then fails to restore.
 
 To inspect or clean a store by hand, with or without a daemon running:
 
@@ -245,9 +258,14 @@ mtplx gc --dir /path/to/session-bank --json
 ```
 
 `mtplx gc` needs no MLX and no model: it reads `manifest.sqlite` and the
-directory tree. `--apply` refuses to run while a daemon answers on the
-default ports, because an out-of-process pass cannot see that daemon's
-writes in flight; `--force` overrides that when you know the daemon is idle.
+directory tree. `--apply` refuses to run while a server has the store open,
+because an out-of-process pass cannot see that server's writes in flight. It
+finds the server on any port: servers hold a shared lock on `store.lock` in
+the store directory. While gc has the store, a server skips its writes
+(`skipped_store_locked`). `--apply` also refuses when a server answers on the
+default ports. A server from before this lock that runs on another port is not
+found, so stop it first. `--force` overrides both checks when you know that the
+server is idle.
 `--dir` defaults to the `ssd_session_cache_dir` in your saved config, then
 `~/.mtplx/session-bank`.
 

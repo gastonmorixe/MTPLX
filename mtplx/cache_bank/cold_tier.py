@@ -40,10 +40,13 @@ from .reconcile import (
     DEFAULT_COLD_TIER_DIR,
     ReconcileReport,
     entry_blob_hashes as _entry_blob_hashes_of,
+    lock_store,
     manifest_blob_hashes as _manifest_blob_hashes_of,
+    manifest_blob_hashes_strict as _manifest_blob_hashes_strict_of,
     manifest_entry_dirs as _manifest_entry_dirs_of,
     prune_empty_parents as _prune_empty_parents_of,
     reconcile_store,
+    STORE_LOCK_FILENAME,
 )
 
 
@@ -107,6 +110,8 @@ MANIFEST_STATS_TTL_S = 5.0
 DISK_USAGE_SCAN_DUTY_DIVISOR = 20
 # The walk yields to foreground traffic every this many files.
 DISK_USAGE_SCAN_YIELD_EVERY_FILES = 4096
+# With an age limit set, how often the writer thread looks for expired entries.
+AGE_EXPIRY_INTERVAL_S = 600.0
 # An encode unit (one eval plus one host copy of at most 32 MiB) that takes
 # this long is reported: it is the bound on how long a request waits.
 ENCODE_SLOW_UNIT_S = 1.0
@@ -444,6 +449,10 @@ class SessionBankColdTier:
             "MTPLX_SSD_WRITE_BUDGET_PER_HOUR", 128 * 1024**3
         )
         self._written_window: deque[tuple[float, int]] = deque()
+        # Optional age limit (0 = off): entries not used for this long are
+        # retired at open and then by a pass on the writer thread.
+        self._max_age_s = _env_float("MTPLX_SSD_SESSION_CACHE_MAX_AGE_S", 0.0)
+        self._next_expiry_at = time.monotonic() + AGE_EXPIRY_INTERVAL_S
         # Foreground-yield contract (2026-08-07): the server wires this to
         # ModelWorkScheduler.foreground_busy so both halves of the SSD path
         # stand down for latency-critical traffic — the encode aborts between
@@ -531,6 +540,9 @@ class SessionBankColdTier:
         # (the owner-thread spill and the writer thread) cannot both spend
         # the same free space above the floor.
         self._reserved_bytes = 0
+        # Shared advisory lock on the store directory (see lock_store),
+        # guarded by _base_lock and held until close() or process death.
+        self._store_lock_fd: int | None = None
         self._stats_lock = threading.Lock()
         self._stats: dict[str, int | float | str | bool | None] = {
             "format_version": COLD_TIER_FORMAT_VERSION,
@@ -549,9 +561,13 @@ class SessionBankColdTier:
             # The disk above the floor had no room for this write; the copy
             # already saved was kept.
             "skipped_no_disk_room": 0,
+            # `mtplx gc --apply` had the store.
+            "skipped_store_locked": 0,
             "skipped_serialize_error": 0,
             "deduped_blob_hits": 0,
             "entries_evicted": 0,
+            "max_age_s": self._max_age_s,
+            "entries_expired": 0,
             "restore_hits": 0,
             "restore_misses": 0,
             "restore_failures": 0,
@@ -589,6 +605,8 @@ class SessionBankColdTier:
             "incremental_missing_blobs": 0,
         }
         self._ensure_store()
+        if self.enabled:
+            self._hold_store_lock()
         self._writer = threading.Thread(
             target=self._writer_loop,
             name="mtplx-sessionbank-ssd-writer",
@@ -889,6 +907,8 @@ class SessionBankColdTier:
             return False
         with self._base_lock:
             self._ensure_store()
+            if not self._store_lock_held(len(token_ids)):
+                return False
             if final_dir.exists():
                 if self._entry_in_manifest(entry_id):
                     self._touch_entry(entry_id)
@@ -1717,6 +1737,17 @@ class SessionBankColdTier:
                 0,
                 managed_disk_bytes - database_disk_bytes - manifest_bytes_at_scan,
             )
+            # What live entries hold, and the part of it no row books because
+            # the entry that wrote it is gone: in use, so not garbage.
+            stats["live_file_bytes"] = max(
+                0,
+                managed_file_bytes
+                - database_file_bytes
+                - int(usage.get("orphan_file_bytes", 0) or 0),
+            )
+            stats["shared_live_file_bytes"] = max(
+                0, stats["live_file_bytes"] - manifest_bytes_at_scan
+            )
             stats["orphan_cleanup_running"] = self._orphan_cleanup_is_running()
             # The disk as the next write will see it, live on every read (a
             # statvfs; the manifest figures are the cached aggregate above):
@@ -1744,10 +1775,13 @@ class SessionBankColdTier:
             stats["largest_session_bytes"] = int(budget.largest_session_bytes)
             stats["reserved_write_bytes"] = reserved
             # Reclaimable garbage is the part of untracked_* a cleanup can
-            # free; the rest is live blobs booked under evicted entries.
+            # free; the rest is live blobs booked under evicted entries. The
+            # cap is the one a write would meet, as in
+            # _reclaim_orphans_if_over_cap.
+            cleanup_cap = 0 if budget.state == DISK_FULL else budget.cap_bytes
             if (
                 self.enabled
-                and managed_disk_bytes > self.max_bytes
+                and managed_disk_bytes > cleanup_cap
                 and int(usage.get("orphan_disk_bytes", 0) or 0) > 0
                 and not bool(usage.get("disk_usage_scan_pending"))
                 and not bool(usage.get("disk_usage_stale"))
@@ -1821,6 +1855,8 @@ class SessionBankColdTier:
                 source.rename(candidate)
                 archive_path = candidate
             self._ensure_store()
+            if self.enabled:
+                self._hold_store_lock()
         with self._stats_lock:
             self._stats["last_archive_path"] = str(archive_path)
         logger.info("SessionBank SSD cache archived to %s", archive_path)
@@ -1837,6 +1873,50 @@ class SessionBankColdTier:
         except queue.Full:
             pass
         self._writer.join(timeout=5.0)
+        if not self._writer.is_alive():
+            with self._base_lock:
+                self._drop_store_lock()
+
+    def _hold_store_lock(self) -> bool:
+        """Hold the shared store lock; False while ``mtplx gc --apply`` has it.
+
+        Checked on every write: an archived store took its lock file along,
+        and a server that started beside a gc gets the lock once that ends.
+        """
+        with self._base_lock:
+            if self._store_lock_fd is not None:
+                try:
+                    if os.path.samestat(
+                        os.fstat(self._store_lock_fd),
+                        os.stat(self.base_dir / STORE_LOCK_FILENAME),
+                    ):
+                        return True
+                except OSError:
+                    pass
+                self._drop_store_lock()
+            try:
+                self._store_lock_fd = lock_store(self.base_dir, exclusive=False)
+            except BlockingIOError:
+                return False
+            return True
+
+    def _drop_store_lock(self) -> None:
+        if self._store_lock_fd is not None:
+            os.close(self._store_lock_fd)
+            self._store_lock_fd = None
+
+    def _store_lock_held(self, prefix_len: int) -> bool:
+        """The write paths' check: gc does not see a write in flight and
+        could delete its blobs, so a write it would race is skipped."""
+        if self._hold_store_lock():
+            return True
+        self._inc("skipped_store_locked")
+        self._record_write_skip(
+            "store_locked",
+            "Not saved to the SSD cache: `mtplx gc --apply` is cleaning it.",
+            prefix_len,
+        )
+        return False
 
     @staticmethod
     def _entry_identity(entry: Any) -> dict[str, Any]:
@@ -1980,7 +2060,16 @@ class SessionBankColdTier:
 
     def _writer_loop(self) -> None:
         while not self._stop.is_set():
-            pending = self._queue.get()
+            wait_s: float | None = None
+            if self._max_age_s > 0 and self.enabled:
+                wait_s = self._next_expiry_at - time.monotonic()
+                if wait_s <= 0:
+                    self._run_expiry_pass()
+                    continue
+            try:
+                pending = self._queue.get(timeout=wait_s)
+            except queue.Empty:
+                continue
             if pending is None:
                 self._queue.task_done()
                 break
@@ -2107,6 +2196,8 @@ class SessionBankColdTier:
         entry_dir_rel = f"entries/{entry_hash_prefix}/{pending.entry_id}"
         with self._base_lock:
             self._ensure_store()
+            if not self._store_lock_held(int(pending.metadata["prefix_len"])):
+                return False
             if final_dir.exists():
                 if self._entry_in_manifest(pending.entry_id):
                     self._touch_entry(pending.entry_id)
@@ -2394,6 +2485,62 @@ class SessionBankColdTier:
                 # scheduler. Retired blobs are also recoverable by the
                 # existing foreground-aware orphan worker after a stop.
                 self._start_orphan_cleanup()
+
+    def _run_expiry_pass(self) -> bool:
+        """One age-limit pass; no failure may end the thread that runs it.
+        False when no orphan cleanup may follow it now."""
+        try:
+            return self._expire_old_entries()
+        except BaseException as exc:
+            logger.warning(
+                "SessionBank SSD age limit pass failed: %s: %s", type(exc).__name__, exc
+            )
+            # Rows may be gone already, and with them what kept a shared blob.
+            return False
+        finally:
+            self._next_expiry_at = time.monotonic() + AGE_EXPIRY_INTERVAL_S
+
+    def _expire_old_entries(self) -> bool:
+        """Retire the entries past the age limit, then their unshared blobs.
+
+        While any live payload is unreadable, which blobs are in use is
+        unknown, so nothing is retired: the row of an expired entry is what
+        keeps a blob it shares from the orphan cleanup. False when the pass
+        ended early after rows were retired.
+        """
+        expired = "FROM entries WHERE last_access_s < ?"
+        cutoff = time.time() - self._max_age_s
+        with self._connect() as conn:
+            rows = conn.execute(f"SELECT * {expired}", (cutoff,)).fetchall()
+        if not rows:
+            return True
+        _, unreadable = _manifest_blob_hashes_strict_of(
+            self.base_dir, on_yield=self._pause_for_foreground
+        )
+        if unreadable is not None:
+            logger.warning(
+                "SessionBank SSD age limit pass removed nothing: the payload.json "
+                "of %s is unreadable",
+                unreadable,
+            )
+            return True
+        garbage: set[str] = set()
+        for row in rows:
+            self._pause_for_foreground()
+            if self._stop.is_set():
+                return not garbage
+            with self._base_lock:
+                if str(row["entry_dir"]) in self._inflight_entry_dirs:
+                    continue
+                with self._connect() as conn:
+                    # Read again: a restore may have used it since the listing.
+                    if not conn.execute(
+                        f"SELECT 1 {expired} AND entry_id = ?", (cutoff, row["entry_id"])
+                    ).fetchone():
+                        continue
+                garbage.update(self._retire_entry_row(row))
+                self._inc("entries_expired")
+        return self._delete_unreferenced_blobs(garbage, strict=True)
 
     def _free_disk_bytes(self) -> int | None:
         try:
@@ -2761,7 +2908,11 @@ class SessionBankColdTier:
         self._invalidate_disk_usage_cache()
 
     def _entry_blob_hashes(self, entry_dir: Path) -> set[str]:
-        return _entry_blob_hashes_of(entry_dir)
+        try:
+            return _entry_blob_hashes_of(entry_dir)
+        except (AttributeError, OSError):
+            # Not an object, or no access: the entry must still be retirable.
+            return set()
 
     def _manifest_blob_hashes(self) -> set[str]:
         return _manifest_blob_hashes_of(self.base_dir)
@@ -2771,9 +2922,12 @@ class SessionBankColdTier:
         candidate_hashes: set[str],
         *,
         on_yield: Callable[[], None] | None = None,
-    ) -> None:
+        strict: bool = False,
+    ) -> bool:
+        """Delete the candidates no live entry names. With ``strict``, a live
+        payload that cannot be read stops the delete. False when it stopped."""
         if not candidate_hashes:
-            return
+            return True
         yield_work = on_yield or self._pause_for_foreground
         candidates = sorted(candidate_hashes)
         generation = -1
@@ -2782,14 +2936,26 @@ class SessionBankColdTier:
         while index < len(candidates):
             yield_work()
             if self._stop.is_set():
-                return
+                return False
             observed = self._generation_now()
             if generation != observed:
                 # Scan without the store lock, yielding between payloads.
                 # Validate its generation under the lock before deleting.
-                still_referenced = _manifest_blob_hashes_of(
-                    self.base_dir, on_yield=yield_work
-                )
+                if strict:
+                    still_referenced, unreadable = _manifest_blob_hashes_strict_of(
+                        self.base_dir, on_yield=yield_work
+                    )
+                    if unreadable is not None:
+                        logger.warning(
+                            "SessionBank SSD blob delete stopped: the payload.json "
+                            "of %s is unreadable",
+                            unreadable,
+                        )
+                        return False
+                else:
+                    still_referenced = _manifest_blob_hashes_of(
+                        self.base_dir, on_yield=yield_work
+                    )
                 generation = observed
             with self._base_lock:
                 if generation != self._generation_now():
@@ -2809,6 +2975,7 @@ class SessionBankColdTier:
                     self._prune_empty_parents(path.parent, stop_at=self.base_dir / "blobs")
                 index += 64
         self._invalidate_disk_usage_cache()
+        return True
 
     def _orphan_cleanup_is_running(self) -> bool:
         with self._disk_usage_lock:
@@ -2859,6 +3026,8 @@ class SessionBankColdTier:
 
     def _orphan_cleanup_worker(self, *, at_start: bool = False) -> None:
         try:
+            if at_start and self._max_age_s > 0 and not self._run_expiry_pass():
+                return
             result = self._cleanup_untracked_cache_once()
             self._record_orphan_cleanup_result(result)
             if at_start:

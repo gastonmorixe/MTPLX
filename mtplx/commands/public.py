@@ -3143,12 +3143,18 @@ def cmd_gc_public(args: Any) -> int:
 
     Read-only by default: prints/returns what is orphaned without deleting
     anything. Pass --apply to actually delete. A concurrently running
-    server can commit a new entry between this scan and its delete, so a
-    server found running on the probed ports blocks --apply unless --force
-    is also given.
+    server can commit a new entry between this scan and its delete, so
+    --apply needs the store's lock, which every server holds while it runs.
+    A server from before the lock is only found on the probed ports; one
+    that answers "API key required" there counts as running. Either blocks
+    --apply unless --force is also given.
     """
 
-    from mtplx.cache_bank.reconcile import DEFAULT_COLD_TIER_DIR, collect_garbage
+    from mtplx.cache_bank.reconcile import (
+        DEFAULT_COLD_TIER_DIR,
+        collect_garbage,
+        lock_store,
+    )
 
     json_output = bool(getattr(args, "json", False))
     apply = bool(getattr(args, "apply", False))
@@ -3162,29 +3168,46 @@ def cmd_gc_public(args: Any) -> int:
             for line in lines:
                 print(line)
 
-    if apply and not force:
-        from mtplx.daemon_client import default_probe_ports, probe_running_daemons
-
-        host = str(getattr(args, "host", "127.0.0.1"))
-        daemons = probe_running_daemons(host=host, ports=default_probe_ports())
-        if daemons:
-            emit(
-                {"ok": False, "reason": "server_running", "ports": [d.port for d in daemons]},
-                lines=[
-                    (
-                        "A MTPLX server is currently running "
-                        f"(port {daemons[0].port}). A session committed while "
-                        "this runs could have its blobs deleted."
-                    ),
-                    (
-                        "Stop the server first (mtplx stop), or pass --force "
-                        "to proceed anyway."
-                    ),
-                ],
+    store_lock: int | None = None
+    store_locked = False
+    if apply:
+        try:
+            store_lock = lock_store(base_dir, exclusive=True)
+        except BlockingIOError:
+            store_locked = True
+    try:
+        if apply and not force:
+            ports = (
+                []
+                if store_locked
+                else _gc_server_ports(str(getattr(args, "host", "127.0.0.1")))
             )
-            return 1
-
-    report = collect_garbage(base_dir, dry_run=not apply)
+            if store_locked or ports:
+                where = "using this store" if store_locked else f"port {ports[0]}"
+                emit(
+                    {
+                        "ok": False,
+                        "reason": "server_running",
+                        "ports": ports,
+                        "store_locked": store_locked,
+                    },
+                    lines=[
+                        (
+                            f"A MTPLX server is currently running ({where}). "
+                            "A session committed while this runs could have "
+                            "its blobs deleted."
+                        ),
+                        (
+                            "Stop the server first (mtplx stop), or pass --force "
+                            "to proceed anyway."
+                        ),
+                    ],
+                )
+                return 1
+        report = collect_garbage(base_dir, dry_run=not apply)
+    finally:
+        if store_lock is not None:
+            os.close(store_lock)
     orphan_entries = len(report["orphan_entry_dirs"])
     orphan_blobs = report["orphan_blob_files"]
     orphan_bytes = report["orphan_file_bytes"]
@@ -3212,6 +3235,27 @@ def cmd_gc_public(args: Any) -> int:
         lines.append("Re-run with --apply to delete.")
     emit(report, lines=lines)
     return 0
+
+
+def _gc_server_ports(host: str) -> list[int]:
+    """Probed ports with an MTPLX server, or with one that wants an API key."""
+
+    from mtplx.daemon_client import (
+        PORT_AUTH_REQUIRED,
+        classify_port_occupant,
+        default_probe_ports,
+        probe_running_daemons,
+    )
+
+    ports = default_probe_ports()
+    daemons = probe_running_daemons(host=host, ports=ports)
+    if daemons:
+        return [daemon.port for daemon in daemons]
+    return [
+        port
+        for port in ports
+        if classify_port_occupant(host, port).kind == PORT_AUTH_REQUIRED
+    ]
 
 
 def _configured_session_bank_dir() -> str | None:

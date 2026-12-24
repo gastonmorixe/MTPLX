@@ -2652,7 +2652,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--apply",
         action="store_true",
         help="Actually delete orphaned files. Without this, only reports "
-        "what would be deleted.",
+        "what would be deleted. Refuses while a server has the store open, "
+        "on any port. A server from before the store lock is only found on "
+        "the default ports: stop such a server first.",
     )
     gc_p.add_argument(
         "--force",

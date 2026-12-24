@@ -4,6 +4,11 @@ All notable user-facing changes to MTPLX. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (fork: gastonmorixe/MTPLX)
+
+- SSD session cache: `mtplx gc --apply` refuses to run while a server has the store open, on any port. New optional age limit `MTPLX_SSD_SESSION_CACHE_MAX_AGE_S` (off by default). `/health` shows `live_file_bytes` and `shared_live_file_bytes`, and its orphan cleanup starts at the limit that the free disk allows. Known limit, not changed: after an eviction the size count can be too low until the next walk of the store.
+- Fixed: the SSD session cache cleanup could delete the files of a session that was saved while the cleanup read the store.
+
 ## [2.13.3.1] - 2026-12-07 (fork: gastonmorixe/MTPLX)
 
 - Adds Qwen4-35B-A3B (`qwen4_moe`) support. It loads on the existing `qwen4_exp` (Qwen 3.8 Flash Next) model family. Preview: see Known issues in the serving guide.
