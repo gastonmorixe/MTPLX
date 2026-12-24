@@ -4,6 +4,12 @@ All notable user-facing changes to MTPLX. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (fork: gastonmorixe/MTPLX)
+
+### Fixed
+
+- **A conversation keeps the date it started with.** MTPLX writes today's date into its tool contract in the system prompt. The date was one value for the whole server and changed after 15 idle minutes or a restart, so a conversation continued the next day lost its saved prompt from that point on. On December 24, 2026, one such conversation read 369,541 of its 371,589 tokens again (424 s). The date now belongs to the conversation, found by a hash of its system text and first user message, for 48 hours after its last use. With the SSD session cache on, it also outlives a restart, in `render-days.json` beside the cache (hash, date and last-use time, no prompt text). A new conversation gets the current date.
+
 ## [2.13.3.1] - 2026-12-07 (fork: gastonmorixe/MTPLX)
 
 - Adds Qwen4-35B-A3B (`qwen4_moe`) support. It loads on the existing `qwen4_exp` (Qwen 3.8 Flash Next) model family. Preview: see Known issues in the serving guide.
