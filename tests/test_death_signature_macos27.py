@@ -699,6 +699,39 @@ def test_starved_free_pages_that_recover_after_the_shed_let_the_request_go_on(
     assert guard.shed["released_bytes"] >= 3 * GIB
 
 
+@pytest.mark.parametrize("recovers", [True, False])
+def test_lagging_counters_pass_but_a_mac_still_swapping_stops(monkeypatch, recovers):
+    monkeypatch.setattr(srv, "_SHED_COUNTERS_MAX_S", 5.0 if recovers else 0.02)
+    monkeypatch.setattr(srv, "_SHED_COUNTERS_POLL_S", 0.0)
+    monkeypatch.setattr(srv, "_shed_after_allocation_failure", lambda state: {})
+
+    def read(bank_bytes, pool_bytes, t):
+        # Two readings after the shed still show the old free pages.
+        freed = 12 * GIB - bank_bytes if recovers and t >= 5.0 else 0
+        return _reading(
+            free=2 * GIB + freed,
+            file_backed=20 * GIB,
+            wired=int(94.0 * GB),
+            compressor=max(4 * GIB, int((8 - t) * GIB)),
+            swap=int(t * GIB / 2),
+            at_s=t,
+        )
+
+    guard, manager, generating = _shed_guard(monkeypatch, read)
+    try:
+        assert guard() is False  # first reading: nothing to compare yet
+        assert guard() is (not recovers)
+    finally:
+        generating.end_generation()
+    assert guard.shed["reason_before"] == "death_signature"
+    assert guard.shed["request_continued"] is recovers
+    if not recovers:
+        assert guard.tripped["reason"] == "death_signature"
+        error = srv._prefill_system_abort_exception(SimpleNamespace(), guard.tripped)
+        assert "swap grew" in error.detail["message"]
+        assert "the compressor grew" not in error.detail["message"]
+
+
 # ---------------------------------------------------------------------------
 # The 2026-09-29 review of 4c9da1ba: the relaxed signature must still catch a
 # dangerous Mac. Runaway compression is measured across a run of requests,

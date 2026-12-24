@@ -22453,6 +22453,13 @@ _RELEASE_SETTLE_MAX_S = 0.25
 _RELEASE_SETTLE_POLL_S = 0.01
 _RELEASE_SETTLE_SLACK_BYTES = 128 * 1024**2
 
+# XNU can answer ``host_statistics64`` from a cache for up to one second
+# (``rate_limit_host_statistics``, osfmk/kern/host.c), while swap comes fresh
+# from sysctl. So a Mac line still crossed after a shed is read again for a
+# little more than that second before it stops the request.
+_SHED_COUNTERS_MAX_S = 1.25
+_SHED_COUNTERS_POLL_S = 0.1
+
 
 def _footprint_overhang_now() -> int | None:
     """The process's footprint beyond MLX's own account (active + pool), or
@@ -22787,7 +22794,7 @@ class _PrefillSystemGuard:
             # footprint.
             self.shed = self._shed_reusable_memory(verdict)
             if self.shed.get("released_bytes") or self.shed.get("pool_bytes"):
-                verdict = self._settled(self._evaluate())
+                verdict = self._after_shed()
             self.shed["request_continued"] = verdict["reason"] is None
             self.shed["reason_before"] = self.shed.pop("_reason_before", None)
             _record_guard_event(self.state, dict(self.shed))
@@ -22837,6 +22844,24 @@ class _PrefillSystemGuard:
             "priced_growth_bytes": self.priced_growth_bytes,
         }
         return True
+
+    def _after_shed(self) -> dict[str, Any]:
+        """The verdict after a shed: a Mac line still crossed is read again
+        until it clears or ``_SHED_COUNTERS_MAX_S`` ends, whatever its reason.
+        The window keeps its older readings, so a Mac that stays short and
+        swaps still stops the request."""
+
+        started = time.monotonic()
+        verdict = self._settled(self._evaluate())
+        while (
+            verdict["reason"] not in (None, "engine_limit")
+            and time.monotonic() - started < _SHED_COUNTERS_MAX_S
+        ):
+            time.sleep(_SHED_COUNTERS_POLL_S)
+            verdict = self._settled(self._evaluate())
+        if self.shed is not None:
+            self.shed["counters_wait_s"] = round(time.monotonic() - started, 3)
+        return verdict
 
     def _settled(self, verdict: dict[str, Any]) -> dict[str, Any]:
         """The verdict again, once memory MLX has just given back has left the
@@ -23395,10 +23420,11 @@ def _prefill_system_abort_exception(
         if current.get("compressor_bytes") is not None and before.get(
             "compressor_bytes"
         ) is not None:
-            grew.append(
-                "the compressor grew "
-                + _gib_text(int(current["compressor_bytes"]) - int(before["compressor_bytes"]))
+            compressed = int(current["compressor_bytes"]) - int(
+                before["compressor_bytes"]
             )
+            if compressed > 0:
+                grew.append("the compressor grew " + _gib_text(compressed))
         if current.get("swap_used_bytes") is not None and before.get(
             "swap_used_bytes"
         ) is not None:
