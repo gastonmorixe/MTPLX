@@ -135,6 +135,7 @@ from mtplx.server.prefill_safety import (
     score_prompt_with_memory_policy,
     settle_wide_prefill_chunk,
 )
+from mtplx.server.render_day_pins import RenderDayPins
 from mtplx.server.retry_prompt import served_prompt_with_appended_turn
 from mtplx.constrained import (
     LLGUIDANCE_VERSION,
@@ -4582,6 +4583,7 @@ class ServerState:
                 f"sudo sysctl iogpu.wired_limit_mb={math.ceil(requested_wired / 1024**2)}"
             )
         self.session_bank_cold_tier = _session_bank_cold_tier_from_args(args)
+        _configure_render_day_pins(self.session_bank_cold_tier)
         # Inkling 2 Mini's restore checkpoints copy every window ring (about 180 MB each), so on a
         # tight Mac the runtime keeps fewer of them; every other family keeps the shared default.
         _checkpoint_budget_fn = getattr(self.runtime, "checkpoint_budget_bytes", None)
@@ -9589,18 +9591,10 @@ _DATE_LINE_PIN: dict[str, Any] = {"day": None, "last_use_monotonic": None}
 
 
 def _pinned_render_day() -> str:
-    # Burst-pinned wall-clock day (audit F11 P2 date-pin). The date line
-    # below is part of the rendered system prompt, so the old "fresh
-    # strftime every call" flipped msg0's bytes at local midnight and every
-    # LIVE session re-prefilled its whole transcript cold mid-conversation.
-    # The day now advances only across an idle boundary: while requests
-    # keep arriving (foreground encodes AND their postcommit re-renders,
-    # which share this module-level pin across threads) the pinned day
-    # holds, and after _DATE_LINE_IDLE_REFRESH_S without any date-line use
-    # the next request re-pins to today. Staleness is bounded by continuous
-    # activity — which is exactly the window where changing the date would
-    # have forced the re-prefill this pin exists to prevent. Fresh daemons
-    # always start on today's date.
+    # Burst-pinned wall-clock day (audit F11 P2 date-pin), for a render that
+    # belongs to no known conversation (_conversation_render_day has the
+    # rest). It holds while requests keep arriving, and after
+    # _DATE_LINE_IDLE_REFRESH_S without any use the next one re-pins to today.
     now = time.monotonic()
     with _DATE_LINE_PIN_LOCK:
         day = _DATE_LINE_PIN["day"]
@@ -9614,22 +9608,105 @@ def _pinned_render_day() -> str:
         return str(day)
 
 
-def _current_date_line() -> str:
-    # Local wall-clock date, day granularity, burst-pinned (see
-    # _pinned_render_day). Injected into the tool and post-tool contracts
-    # so the model stops anchoring "latest version" reasoning (and search
-    # queries) to its training cutoff — without it, queries came out as
-    # "latest X 2024 2025" and final answers dismissed fresher tool results
-    # (2026-07-03 founder report). Day granularity keeps prompt bytes
-    # stable within a day, and the burst pin keeps them stable across
-    # midnight for sessions that are mid-conversation.
-    return f"Today's date is {_pinned_render_day()}."
+RENDER_DAY_PINS = RenderDayPins()
+
+
+def _configure_render_day_pins(cold_tier: Any | None) -> None:
+    """Keep the conversations' dates beside the SSD session cache, so they
+    outlive a restart as long as the saved prompts do. No cache, no file."""
+    RENDER_DAY_PINS.configure(getattr(cold_tier, "base_dir", None))
+
+
+def _message_field(message: Any, name: str) -> Any:
+    if isinstance(message, dict):
+        return message.get(name)
+    return getattr(message, name, None)
+
+
+def _conversation_identity(messages: Sequence[Any]) -> str | None:
+    """Hash of what a client sends again on every turn: its system text and
+    its first user message. None without a user message.
+
+    The same before and after _vision_extract_and_flatten, because the
+    post-tool contract is written before it and the prompt encoded after it:
+    an image counts as its placeholder, and an escaped control literal as the
+    literal. The role names are left out: a system text may come as
+    ``developer``. The session id is no identity here, it can change between
+    two requests of one conversation.
+    """
+
+    def text(content: Any) -> str:
+        if isinstance(content, list):
+            content = "".join(
+                _VISION_PLACEHOLDER
+                if isinstance(item, dict)
+                and (item.get("type") == "image_url" or "image_url" in item)
+                else _content_to_text([item])
+                for item in content
+            )
+        content = _content_to_text(content)
+        for token in _VISION_CONTROL_LITERALS:
+            content = content.replace(token.replace("|", "\\|"), token)
+        return content
+
+    system: list[str] = []
+    for message in messages:
+        role = str(_message_field(message, "role") or "").lower()
+        if role in {"system", "developer"}:
+            system.append(text(_message_field(message, "content")))
+        elif role == "user":
+            opening = [*system, text(_message_field(message, "content"))]
+            return hashlib.sha256(
+                json.dumps(opening).encode("utf-8")
+            ).hexdigest()[:32]
+    return None
+
+
+def _conversation_render_day(messages: Sequence[Any], *, store: bool = True) -> str:
+    """The date this conversation's contracts carry: the one its first request
+    got, across idle time, midnight and a restart (RenderDayPins). The date is
+    in the system prompt, so another one makes the engine read the whole
+    conversation again.
+
+    A request with no assistant turn opens a conversation. If its pin has been
+    idle, the pin belongs to an earlier conversation with the same opening (a
+    daily job sends one fixed prompt), and the new one takes today's date.
+    ``store=False`` (a token count) reads the pin and changes nothing.
+    """
+    key = _conversation_identity(messages)
+    if key is None:
+        return _pinned_render_day()
+    opening = not any(
+        str(_message_field(message, "role") or "").lower() == "assistant"
+        for message in messages
+    )
+    return RENDER_DAY_PINS.day(
+        key,
+        today=time.strftime("%B %d, %Y"),
+        now=time.time(),
+        restart_after_s=_DATE_LINE_IDLE_REFRESH_S if opening else None,
+        store=store,
+    )
+
+
+_DATE_LINE_HEAD = "Today's date is "
+
+
+def _current_date_line(render_day: str | None = None) -> str:
+    # Local wall-clock date, day granularity: the conversation's own
+    # (_conversation_render_day), or the burst pin without one. Injected into
+    # the tool and post-tool contracts so the model stops anchoring "latest
+    # version" reasoning (and search queries) to its training cutoff. Without
+    # it, queries came out as "latest X 2024 2025" and final answers
+    # dismissed fresher tool results (2026-07-03 founder report).
+    return f"{_DATE_LINE_HEAD}{render_day or _pinned_render_day()}."
 
 
 def _mtplx_tool_contract_text(
     tools: list[dict[str, Any]],
     *,
     tool_choice: Any = None,
+    render_day: str | None = None,
 ) -> str:
     pairs = [
         (signature, _tool_spec_name(tool) or "")
@@ -9669,7 +9746,7 @@ def _mtplx_tool_contract_text(
     # other per-request steering text (see _with_mtplx_tool_contract); the
     # parameter stays for the callers, the text no longer depends on it.
     return (
-        f"{_MTPLX_TOOL_CONTRACT_SENTINEL} {_current_date_line()} Your "
+        f"{_MTPLX_TOOL_CONTRACT_SENTINEL} {_current_date_line(render_day)} Your "
         "training data ends before today; treat tool results as more "
         "current than your own knowledge. "
         f"Declared tools and schemas: {allowed}. "
@@ -9726,7 +9803,7 @@ def _with_mtplx_no_tool_contract(
     return updated
 
 
-def _mtplx_post_tool_answer_contract_text() -> str:
+def _mtplx_post_tool_answer_contract_text(render_day: str | None = None) -> str:
     # The direct-reply contract above was tuned to stop protocol-tag
     # leakage on plain turns, and its anti-verbosity clauses ("one short
     # friendly sentence", "no markdown lists, analysis, examples")
@@ -9737,7 +9814,7 @@ def _mtplx_post_tool_answer_contract_text() -> str:
     # format restriction (2026-07-03 founder report: detailed questions
     # kept getting ~30-word answers, only when search ran).
     return (
-        f"{_MTPLX_POST_TOOL_ANSWER_SENTINEL} {_current_date_line()} The "
+        f"{_MTPLX_POST_TOOL_ANSWER_SENTINEL} {_current_date_line(render_day)} The "
         "tool phase of this turn is closed and its results are in the "
         "conversation above. Those results are more current than your "
         "training data — when they conflict, trust the tool results "
@@ -9762,7 +9839,9 @@ def _with_mtplx_post_tool_answer_contract(
     # _with_mtplx_no_tool_contract above (audit F11 #6): it activates on the
     # FINAL round of a tool loop, exactly when the session's banked prefix
     # is largest and a msg0 rewrite was most expensive.
-    contract = _mtplx_post_tool_answer_contract_text()
+    contract = _mtplx_post_tool_answer_contract_text(
+        _conversation_render_day(messages)
+    )
     if not messages:
         return [ChatMessage(role="user", content=contract)]
     updated = list(messages)
@@ -10199,10 +10278,15 @@ def _with_mtplx_tool_contract(
     tools: list[dict[str, Any]] | None,
     tool_choice: Any = None,
     observability: dict[str, Any] | None = None,
+    render_day: str | None = None,
 ) -> list[dict[str, Any]]:
     if not tools:
         return normalized
-    contract = _mtplx_tool_contract_text(tools, tool_choice=tool_choice)
+    contract = _mtplx_tool_contract_text(
+        tools,
+        tool_choice=tool_choice,
+        render_day=render_day or _conversation_render_day(normalized),
+    )
     tail_contract = (
         _mtplx_coding_agent_tail_contract_text(tools)
         if _should_add_mtplx_coding_agent_tail_contract(normalized, tools=tools)
@@ -17293,7 +17377,9 @@ def _transient_trailing_user_sentinel_texts() -> tuple[str, ...]:
         _mtplx_pi_convergence_contract_text(),
         _mtplx_forced_tool_choice_text(),
         _mtplx_no_tool_contract_text(),
-        _mtplx_post_tool_answer_contract_text(),
+        # Its head only, without the date: 48 chars of the full text reach
+        # into the month, and a conversation may carry an earlier one.
+        f"{_MTPLX_POST_TOOL_ANSWER_SENTINEL} {_DATE_LINE_HEAD}",
     )
 
 
@@ -17486,6 +17572,7 @@ def _encode_messages(
     tool_prompt_mode: str = _TOOL_PROMPT_MODE_HYBRID,
     template_observability: dict[str, Any] | None = None,
     allow_committed_reasoning: bool = False,
+    store_render_day: bool = True,
 ) -> list[int]:
     """Memoizing front for :func:`_encode_messages_uncached`.
 
@@ -17498,7 +17585,19 @@ def _encode_messages(
     the tokenizer fingerprint in both cache keys is taken once, and taken
     again before the whole-request entry and the new segment ids are
     stored, which happens only if it did not change.
+
+    ``store_render_day=False`` (a token count) uses the conversation's date
+    without pinning one.
     """
+    # Taken once, so the cache key and the render cannot disagree.
+    render_day = (
+        _conversation_render_day(messages, store=store_render_day)
+        if _tool_contract_active_for_mode(
+            tools_active=bool(tools),
+            tool_prompt_mode=_normalize_tool_prompt_mode(tool_prompt_mode),
+        )
+        else None
+    )
     with _chat_encode_snapshot(tokenizer) as snapshot:
         if not GLOBAL_CHAT_ENCODE_CACHE.enabled():
             return _encode_messages_uncached(
@@ -17515,6 +17614,7 @@ def _encode_messages(
                 tool_prompt_mode=tool_prompt_mode,
                 template_observability=template_observability,
                 allow_committed_reasoning=allow_committed_reasoning,
+                render_day=render_day,
             )
         try:
             tokenizer_key = _chat_encode_tokenizer_key(
@@ -17542,17 +17642,12 @@ def _encode_messages(
                     "tool_choice": tool_choice,
                     "tool_prompt_mode": tool_prompt_mode,
                     "committed_reasoning": bool(allow_committed_reasoning),
-                    # The rendered prompt embeds the current date (tool contract's
-                    # burst-pinned _current_date_line; hypothetically also
-                    # strftime_now-style templates reading the raw wall clock).
-                    # Key on BOTH days so the key flips whenever either source
-                    # can change the render: raw wall clock covers
-                    # template-embedded dates at midnight, the pinned day covers
-                    # the contract line at pin refresh. A flip only re-renders
-                    # once — the pinned contract bytes stay identical across
-                    # midnight, so session/bank prefixes are unaffected.
+                    # The rendered prompt embeds a date: the conversation's
+                    # own in the tool contract, and the raw wall clock in a
+                    # strftime_now-style template. Key on both, so the key
+                    # flips whenever either can change the render.
                     "render_day": (
-                        f"{time.strftime('%Y-%m-%d')}:{_pinned_render_day()}"
+                        f"{time.strftime('%Y-%m-%d')}:{render_day or ''}"
                     ),
                 }
                 key = ChatEncodeCache.make_key(
@@ -17584,6 +17679,7 @@ def _encode_messages(
             tool_prompt_mode=tool_prompt_mode,
             template_observability=fresh_observability,
             allow_committed_reasoning=allow_committed_reasoning,
+            render_day=render_day,
         )
         if key is not None and snapshot.confirm(force=True):
             GLOBAL_CHAT_ENCODE_CACHE.put(key, ids, fresh_observability)
@@ -17608,6 +17704,7 @@ def _encode_messages_uncached(
     tool_prompt_mode: str = _TOOL_PROMPT_MODE_HYBRID,
     template_observability: dict[str, Any] | None = None,
     allow_committed_reasoning: bool = False,
+    render_day: str | None = None,
 ) -> list[int]:
     if getattr(tokenizer, "inkling_protocol", False) is True:
         from mtplx.models.inkling.protocol import encode
@@ -17672,6 +17769,7 @@ def _encode_messages_uncached(
             tools=tools,
             tool_choice=tool_choice,
             observability=template_observability,
+            render_day=render_day or _conversation_render_day(messages),
         )
     elif effective_tool_prompt_mode == _TOOL_PROMPT_MODE_NATIVE and tools:
         normalized, native_tail_added = _with_mtplx_native_agent_tail(
@@ -17955,13 +18053,16 @@ def _render_messages_for_postcommit(
     preserve_thinking: bool,
     tools: list[dict[str, Any]] | None,
     tool_prompt_mode: str = _TOOL_PROMPT_MODE_HYBRID,
+    render_day: str | None = None,
 ) -> str | None:
     effective_tool_prompt_mode = _normalize_tool_prompt_mode(tool_prompt_mode)
     if _tool_contract_active_for_mode(
         tools_active=bool(tools),
         tool_prompt_mode=effective_tool_prompt_mode,
     ):
-        normalized = _with_mtplx_tool_contract(normalized, tools=tools)
+        normalized = _with_mtplx_tool_contract(
+            normalized, tools=tools, render_day=render_day
+        )
     template_tools = _template_tools_for_prompt_mode(
         tools,
         tool_prompt_mode=effective_tool_prompt_mode,
@@ -18101,6 +18202,9 @@ def _postcommit_next_turn_prefix_ids(
         ),
         tools=tools,
         tool_prompt_mode=tool_prompt_mode,
+        # From the messages, as the request encode takes it: normalizing them
+        # for the template may change the text the identity is made of.
+        render_day=_conversation_render_day(history_messages) if tools else None,
     )
     if not rendered:
         return None
@@ -46758,6 +46862,7 @@ def create_app(state: ServerState) -> FastAPI:
             tools=policy.prompt_tool_specs,
             tool_choice=chat_request.tool_choice,
             tool_prompt_mode=policy.tool_prompt_mode,
+            store_render_day=False,
         )
         return {"input_tokens": len(prompt_ids)}
 

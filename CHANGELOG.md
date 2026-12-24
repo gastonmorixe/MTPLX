@@ -6,8 +6,14 @@ All notable user-facing changes to MTPLX. The format is based on
 
 ## [Unreleased] (fork: gastonmorixe/MTPLX)
 
+### Changed
+
 - SSD session cache: `mtplx gc --apply` refuses to run while a server has the store open, on any port. New optional age limit `MTPLX_SSD_SESSION_CACHE_MAX_AGE_S` (off by default). `/health` shows `live_file_bytes` and `shared_live_file_bytes`, and its orphan cleanup starts at the limit that the free disk allows. Known limit, not changed: after an eviction the size count can be too low until the next walk of the store.
-- Fixed: the SSD session cache cleanup could delete the files of a session that was saved while the cleanup read the store.
+
+### Fixed
+
+- **A conversation keeps the date it started with.** MTPLX writes today's date into its tool contract in the system prompt. The date was one value for the whole server and changed after 15 idle minutes or a restart, so a conversation continued the next day lost its saved prompt from that point on. On December 24, 2026, one such conversation read 369,541 of its 371,589 tokens again (424 s). The date now belongs to the conversation, found by a hash of its system text and first user message, for 48 hours after its last use. With the SSD session cache on, it also outlives a restart, in `render-days.json` beside the cache (hash, date and last-use time, no prompt text). A new conversation gets the current date.
+- The SSD session cache cleanup could delete the files of a session that was saved while the cleanup read the store.
 
 ## [2.13.3.1] - 2026-12-07 (fork: gastonmorixe/MTPLX)
 
