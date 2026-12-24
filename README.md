@@ -66,7 +66,7 @@ brew install youssofal/mtplx/mtplx
 mtplx start
 ```
 
-or `python3 -m pip install mtplx` if you prefer pip. All releases are listed at [mtplx.com/releases](https://mtplx.com/releases/).
+or `uv tool install mtplx` if you prefer [uv](https://docs.astral.sh/uv/). All releases are listed at [mtplx.com/releases](https://mtplx.com/releases/).
 
 Requirements: Apple Silicon (M1 or newer), macOS 14+. The app and CLI use
 one recommendation policy on M3, M4 and M5: Qwen 3.5 4B Optimized Speed below

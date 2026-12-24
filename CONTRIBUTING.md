@@ -5,9 +5,9 @@ MTPLX is production software; changes here ship worldwide via pip, Homebrew, and
 Before opening a PR:
 
 ```bash
-python -m pip install -e ".[dev,server]"
-python -m pytest tests/test_no_mlx_imports.py tests/test_public_cli.py tests/test_runtime_kpis.py
-python -m build
+uv sync --extra dev --extra server
+uv run --no-sync python -m pytest tests/test_no_mlx_imports.py tests/test_public_cli.py tests/test_runtime_kpis.py
+uv build
 scripts/fresh_venv_smoke.sh
 ```
 

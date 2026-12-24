@@ -14,7 +14,7 @@ space as the original n-gram table. Conversion uses bounded working chunks.
 Run with the Python environment containing MTPLX:
 
 ```sh
-python -m mtplx.ngram_row_layout /path/to/model/ngram-table.safetensors \
+uv run --no-sync python -m mtplx.ngram_row_layout /path/to/model/ngram-table.safetensors \
   --out /path/to/cache/ngram.rows.safetensors
 MTPLX_NGRAM_ROW_FILE=/path/to/cache/ngram.rows.safetensors \
   mtplx serve --model /path/to/model

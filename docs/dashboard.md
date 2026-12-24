@@ -100,7 +100,7 @@ subscribes via `GET /v1/mtplx/metrics/stream` (SSE, 200 ms snapshot
 cadence interleaved with bus events) and polls `/metrics`,
 `/admin/sessions`, and `/v1/mtplx/prefill_history` for tabular state.
 Same origin, same port, same process. Built bundle ships inside the
-wheel via `[tool.setuptools.package-data]` so `pip install mtplx` is enough.
+wheel via `[tool.setuptools.package-data]` so `uv tool install mtplx` is enough.
 
 ## New HTTP endpoints
 

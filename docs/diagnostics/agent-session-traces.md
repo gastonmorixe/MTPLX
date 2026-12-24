@@ -92,7 +92,7 @@ with that budget and raise the command's bound. Use the uncapped request
 replay below and real clients to evaluate long coding sessions.
 
 ```sh
-python scripts/mtp_cost_probe.py request.json \
+uv run --no-sync python scripts/mtp_cost_probe.py request.json \
   --request-log /path/to/run/requests.jsonl --out /path/to/new/probe \
   --base-url http://127.0.0.1:8211 --repeats 2
 ```

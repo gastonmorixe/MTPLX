@@ -138,7 +138,7 @@ into the same environment that runs `mtplx`. For a source checkout:
 ```bash
 uv pip install --python .venv/bin/python --no-deps \
   "mlx-lm @ git+https://github.com/ml-explore/mlx-lm.git@985af30df768a6f4dd2d0c7969d1868ca5dc3e1a"
-.venv/bin/python -c 'from mlx_lm.models.cache import ArraysCache; c=ArraysCache(1); assert hasattr(c, "_lp_advance") and hasattr(c, "_len_advance")'
+uv run --no-sync python -c 'from mlx_lm.models.cache import ArraysCache; c=ArraysCache(1); assert hasattr(c, "_lp_advance") and hasattr(c, "_len_advance")'
 ```
 
 The check prevents a known per-token Metal buffer-object leak during long

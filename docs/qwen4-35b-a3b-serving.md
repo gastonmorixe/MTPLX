@@ -170,7 +170,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"mtplx-qwen4-35b-a3b-optimized-speed-fp16",
        "messages":[{"role":"user","content":"Write a Python LRU cache class."}],
        "max_tokens":256,"temperature":1.0,"top_p":0.95,"top_k":20}' \
-  | python3 -c 'import json,sys; s=json.load(sys.stdin)["mtplx_stats"]; print(s["decode_tok_s"], s["accepted_by_depth"], s["drafted_by_depth"])'
+  | jq -c '.mtplx_stats | [.decode_tok_s, .accepted_by_depth, .drafted_by_depth]'
 ```
 
 Image input and tool calls both passed a live check on this pack.
@@ -178,7 +178,7 @@ Image input and tool calls both passed a live check on this pack.
 ## Check that the fast path is on
 
 ```sh
-curl -s http://127.0.0.1:8000/health | python3 -m json.tool | less
+curl -s http://127.0.0.1:8000/health | jq . | less
 ```
 
 Look for these values:

@@ -28,14 +28,20 @@ launcher from a directory of your choice.
 Python-only install:
 
 ```bash
-python3 -m pip install -U mtplx
+uv tool install mtplx@latest
 mtplx help
+```
+
+This installs the original project from PyPI into its own environment. To install this fork, which PyPI does not have:
+
+```bash
+uv tool install --python 3.14 'git+https://github.com/gastonmorixe/MTPLX.git'
 ```
 
 For local development:
 
 ```bash
-python -m pip install -e ".[dev,server]"
+uv sync --extra dev --extra server
 ```
 
 ## Runtime Dependencies

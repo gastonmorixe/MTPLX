@@ -26,7 +26,7 @@ engine memory limits, context windows or admission checks.
 Homebrew is the recommended macOS path. Python-only installs can use PyPI:
 
 ```bash
-python3 -m pip install -U mtplx
+uv tool install mtplx@latest
 ```
 
 The built-in downloader is the default. For faster parallel downloads, install aria2 and opt in:
@@ -43,7 +43,7 @@ Hugging Face credentials are passed to aria2c through standard input and are nev
 
 ```bash
 # 1. Let Python use the macOS keychain (what pip itself does). MTPLX picks it up when it is installed.
-python3 -m pip install truststore
+uv tool install mtplx --with truststore
 
 # 2. Or point Python at the proxy's root certificate (ask your IT team for the .pem file).
 export SSL_CERT_FILE=/path/to/proxy-root.pem REQUESTS_CA_BUNDLE=/path/to/proxy-root.pem
@@ -55,7 +55,7 @@ The GitHub release wheel remains available for reproducible installs:
 
 ```bash
 gh release download --repo youssofal/mtplx --pattern '*.whl'   # latest tagged release
-python3 -m pip install ./mtplx-*-py3-none-any.whl
+uv tool install ./mtplx-*-py3-none-any.whl
 ```
 
 The commands above are no-MLX-safe except generation and serving. A missing MLX runtime should appear in `doctor` as an actionable dependency issue, not a traceback.

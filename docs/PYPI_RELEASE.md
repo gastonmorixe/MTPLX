@@ -49,13 +49,12 @@ gh run watch --repo youssofal/MTPLX --exit-status
 ## Verify the public install
 
 ```bash
-python3 -m venv /tmp/mtplx-pypi-verify
-/tmp/mtplx-pypi-verify/bin/python -m pip install -U pip
-/tmp/mtplx-pypi-verify/bin/python -m pip install mtplx
-/tmp/mtplx-pypi-verify/bin/mtplx help
+uvx --isolated --no-cache mtplx@latest --version
+uvx mtplx@latest help
 ```
 
-A stable vX.Y.Z release should install without `--pre` once it is
+The first command ignores the local cache, so it shows the version that PyPI
+has now. A stable vX.Y.Z release should install without `--prerelease allow` once it is
 explicitly published.
 
 ## Release guardrails

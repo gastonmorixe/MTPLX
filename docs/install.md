@@ -6,7 +6,7 @@ MTPLX is Apple-Silicon-first:
 
 - macOS 14.0 or newer
 - native arm64 Python 3.11 or newer
-- `python3 -m pip install mlx` in that same environment
+- MLX, which `uv tool install mtplx` installs in the same environment
 - enough unified memory and disk for the selected model/profile, checked by `mtplx doctor`
 
 On M3, M4 and M5, the app and CLI recommend Qwen 3.5 4B Optimized Speed

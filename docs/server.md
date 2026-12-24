@@ -107,7 +107,7 @@ costs a whole page either way. What changes is which pages. Build the file
 with:
 
 ```bash
-python tests/ngram_row_hotness.py --model <model dir> --prompt-tokens 65536
+uv run --no-sync python tests/ngram_row_hotness.py --model <model dir> --prompt-tokens 65536
 ```
 
 It hashes a corpus through the model's own n-gram hash (lifted out of the

@@ -24,16 +24,19 @@ xcrun -sdk macosx metal --version
 
 # 2. Exact ABI pins. nanobind MUST match the version the mlx wheel was built
 #    with; a mismatch imports cleanly and then rejects every mx.array.
-python -m pip install "nanobind==2.15.0"
-python -c "import mlx.core as mx; print('mlx', mx.__version__)"
+#    uv.lock can have another version, so do this again after each uv sync.
+uv pip install "nanobind==2.15.0" setuptools wheel
+uv run --no-sync python -c "import mlx.core as mx; print('mlx', mx.__version__)"
 
 # 3. Build in place (puts _ext*.so and mtplx_qsa_kernels.metallib inside the
 #    mtplx_qsa_kernels/ package directory, where the wrapper finds them).
 cd native_extensions/qsa_kernels
-python setup.py build_ext --inplace
+#    --project is necessary: this folder has its own pyproject.toml, and without
+#    it uv makes a new, empty .venv here.
+uv run --no-sync --project ../.. python setup.py build_ext --inplace
 
 # 4. Prove the artifact, not the symbol.
-python - <<'PY'
+uv run --no-sync --project ../.. python - <<'PY'
 import mtplx_qsa_kernels as ext
 print(ext.BUILT_AGAINST_MLX, ext.BUILT_AGAINST_NANOBIND, ext.METAL_LIBRARY)
 from mtplx.kernels.qsa_prefill_direct import (
@@ -82,7 +85,7 @@ Run native pipeline/model checks under the project's verified fan procedure.
 * **nanobind drift.** `nanobind>=2` at the MTPLX root is a floor, not a pin.
   The exact version is what matters; `abi_probe` catches a mismatch at import
   and disables the lane with one warning.
-* **mlx upgrade.** Any `pip install -U mlx`, even inside MTPLX's
+* **mlx upgrade.** Any `uv pip install -U mlx`, even inside MTPLX's
   `>=0.32.2,<0.33` runtime range, invalidates this build. The wrapper detects
   it: `BUILT_AGAINST_MLX` is compared against the imported version at
   readiness, and a mismatch warns once and disables the lane, so the symptom
