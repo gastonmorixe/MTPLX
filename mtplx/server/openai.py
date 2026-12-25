@@ -261,6 +261,7 @@ from mtplx.server.omlx_bridge import (
 )
 from mtplx.server.omlx_bridge.chat_markers import ChatMarkers, NativeBegin
 from mtplx.server.omlx_bridge.native_turn import (
+    CUT_IN_THINKING,
     MARKUP_IN_VALUE,
     NATIVE_OPENER_RE,
     OTHER_FORMAT,
@@ -8611,10 +8612,10 @@ _DROPPED_TOOL_CALL_ADVICE = {
 
 
 def _possible_example_notice(
-    reason: str | None, count: int, *, at_least: bool
+    reason: str | None, count: int, *, at_least: bool, sent: bool
 ) -> str | None:
     """The calls were possibly only examples: the text must not tell the model
-    to send them again."""
+    to send them again. ``sent``: the client got other calls of this reply."""
     many = count > 1
     calls = f"{'at least ' if at_least else ''}{count} tool calls" if many else "a tool call"
     was, it = ("were", "them") if many else ("was", "it")
@@ -8627,6 +8628,12 @@ def _possible_example_notice(
             f"[{calls[0].upper()}{calls[1:]} in this reply {was} not run, because "
             f"text stands behind {it}. {advice} as the last thing in your reply.]"
         )
+    if reason == CUT_IN_THINKING:
+        others = " The other calls of this reply were sent." if sent else ""
+        return (
+            f"[This reply was cut off, and {calls} in the thinking {was} not run. "
+            f"{advice} in your answer.{others}]"
+        )
     return None
 
 
@@ -8636,9 +8643,12 @@ def _dropped_tool_calls_notice(
     *,
     at_least: bool = False,
     declared: Iterable[str] = (),
+    sent: bool = False,
 ) -> str:
     """Visible truth for a turn that lost calls: how many, and why."""
-    if notice := _possible_example_notice(reason, count, at_least=at_least):
+    if notice := _possible_example_notice(
+        reason, count, at_least=at_least, sent=sent
+    ):
         return notice
     why, how = _DROPPED_TOOL_CALL_REASONS.get(
         str(reason), ("a call could not be read", "")
@@ -46052,6 +46062,7 @@ def create_app(state: ServerState) -> FastAPI:
                                 reason,
                                 at_least=bool(stats.get("tool_calls_dropped_at_least")),
                                 declared=dropped_declared,
+                                sent=bool(stats.get("tool_calls_emitted")),
                             )
                         )
                     if markers:
@@ -47708,6 +47719,8 @@ def create_app(state: ServerState) -> FastAPI:
                     thinking_enabled=thinking_enabled,
                     model_ended=False,
                     repair_unclosed=False,
+                    # A stop string is only searched in the answer.
+                    thinking_closed=True,
                 )
                 stop_stats = stop_generated["stats"]
                 stop_calls = extraction.tool_calls
@@ -47736,6 +47749,7 @@ def create_app(state: ServerState) -> FastAPI:
                             extraction.dropped_reason,
                             at_least=extraction.dropped_at_least,
                             declared=extraction.dropped_declared,
+                            sent=bool(stop_calls),
                         ),
                     )
                 stop_stats["tool_parse_status"] = extraction.status
@@ -47945,6 +47959,7 @@ def create_app(state: ServerState) -> FastAPI:
                         dropped_reason,
                         at_least=dropped_at_least,
                         declared=getattr(extraction, "dropped_declared", ()),
+                        sent=True,
                     ),
                 )
                 generated["stats"]["unexecuted_tool_call_notice"] = True

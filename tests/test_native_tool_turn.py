@@ -39,6 +39,11 @@ BEHIND_NOTICE_2 = (
     "they were only examples, do nothing. If you want to run them, send them again "
     "as the last thing in your reply.]"
 )
+CUT_NOTICE = (
+    "[This reply was cut off, and a tool call in the thinking was not run. If it "
+    "was only an example, do nothing. If you want to run it, send it again in your "
+    "answer.]"
+)
 READ = ("read", {"path": "/a"})
 RUN = ("bash", {"command": "rm -rf build"})
 
@@ -2153,3 +2158,32 @@ def test_the_text_around_removed_calls_makes_no_new_call(monkeypatch):
     for reply in _run_all(monkeypatch, text):
         assert reply.calls == []
         assert "<tool_call>" not in reply.content
+
+
+def test_the_notice_of_a_reply_that_was_cut_in_the_thinking(monkeypatch):
+    # A stop string is only searched in the answer, so it cuts no thinking.
+    for text in ("Plan.</think>Look.", f"Plan {GOOD} so.</think>Look."):
+        for reply in _run_all(monkeypatch, f"{text}{BASH}\nSTOP x", thinking=True, stop=["STOP"]):
+            assert _lost(reply) == (1, None, "reply_cut_off")
+    monkeypatch.setattr(
+        monkeypatch, "setattr", _end_with(monkeypatch, finish_reason="length")
+    )
+    open_call = BASH[: BASH.index("</parameter>")]
+    for lane in LANES:
+        for text in (f"Plan: {BASH} more", f"Plan: {BASH}", f"Plan: {open_call}"):
+            reply = _run(monkeypatch, text, lane, thinking=True, tools=TOOLS)
+            assert reply.calls == []
+            assert _lost(reply)[2] == "cut_off_in_thinking"
+            assert reply.content.endswith(CUT_NOTICE)
+            assert "again.]" not in reply.content
+        # A call with no parameters cannot be cut: it is sent, and the notice
+        # says that, so that the model does not send it again.
+        text = f"Plan: {NO_ARGUMENTS}{BASH}"
+        reply = _run(monkeypatch, text, lane, thinking=True, tools=TOOLS)
+        assert reply.calls == [("read", {})]
+        assert reply.content.endswith(
+            f"{CUT_NOTICE[:-1]} The other calls of this reply were sent.]"
+        )
+        # The thinking closed: a call in the answer was cut.
+        reply = _run(monkeypatch, f"Plan.</think>{open_call}", lane, thinking=True, tools=TOOLS)
+        assert _lost(reply)[2] == "reply_cut_off"

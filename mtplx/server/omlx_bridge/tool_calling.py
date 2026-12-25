@@ -20,6 +20,8 @@ from typing import Any
 
 from mtplx.server.omlx_bridge.chat_markers import ChatMarkers, OriginalValues
 from mtplx.server.omlx_bridge.native_turn import (
+    CUT_IN_THINKING,
+    CUT_REPLY,
     NATIVE_OPENER_RE,
     Convert,
     begins_a_call,
@@ -1191,6 +1193,10 @@ def extract_tool_calls_with_thinking(
     declared = result.dropped_declared
     first = result
     left = lost_first = 0
+    # The token limit or a repetition stop ended a thinking that was still open.
+    cut_in_thinking = (
+        thinking and thinking_is_text and not thinking_closed and not model_ended
+    )
     if native_thinking is not None and thinking_is_text:
         left = calls_left_in_reasoning(native_thinking, _allowed_tool_names(tools))
         lost = lost_calls_in_reasoning(
@@ -1227,6 +1233,8 @@ def extract_tool_calls_with_thinking(
             status = thinking_result.status
             malformed = thinking_result.malformed_reason
             source = thinking_result.parser_source
+    if cut_in_thinking and dropped[2] in (CUT_REPLY, "left_in_reasoning"):
+        dropped = (*dropped[:2], CUT_IN_THINKING)
     return ToolCallExtraction(
         cleaned_text=result.cleaned_text,
         tool_calls=calls,
