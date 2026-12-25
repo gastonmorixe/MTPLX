@@ -8492,6 +8492,41 @@ def _unknown_tool_unexecuted_call_notice(
     )
 
 
+def _dropped_tool_calls_notice(count: int) -> str:
+    """Visible truth for a turn that sent some calls and lost others."""
+    if count == 1:
+        return (
+            "[1 tool call in this reply could not be read and was not run. "
+            "Send it again.]"
+        )
+    return (
+        f"[{count} tool calls in this reply could not be read and were not "
+        "run. Send them again.]"
+    )
+
+
+def _record_dropped_tool_calls(
+    stats: dict[str, Any],
+    *,
+    dropped: int,
+    reason: str | None,
+    response_id: str,
+) -> None:
+    """Put lost tool calls in the stats and the log: a count and a fixed code,
+    never the model's text. A turn that lost nothing gets no field."""
+    if dropped <= 0:
+        return
+    code = reason or "unreadable_arguments"
+    stats["tool_calls_dropped"] = int(dropped)
+    stats["tool_calls_dropped_reason"] = code
+    LOGGER.warning(
+        "tool calls dropped: request_id=%s count=%d reason=%s",
+        response_id,
+        dropped,
+        code,
+    )
+
+
 def _append_unexecuted_tool_notice(text: str, notice: str) -> str:
     """Append the notice as a trailing paragraph; idempotent per turn."""
     base = (text or "").rstrip()
@@ -11880,6 +11915,10 @@ class _ToolCallStreamParser:
     def feed(self, text: str) -> list[dict[str, Any]]:
         raise NotImplementedError
 
+    @property
+    def refused_block_end(self) -> int:
+        return -1
+
     def finish(self) -> list[dict[str, Any]]:
         raise NotImplementedError
 
@@ -11931,6 +11970,12 @@ class _SuffixedNativeToolCallStreamParser(_ToolCallStreamParser):
     @property
     def remaining_text(self) -> str:
         return self._remaining_text
+
+    @property
+    def refused_block_end(self) -> int:
+        """Offset in ``raw_text`` just past this refused block, -1 if open."""
+        span = self._complete_span(final=False)
+        return -1 if span is None else len(self._raw) - len(span[1])
 
     def _complete_span(self, *, final: bool) -> tuple[str, str] | None:
         stripped = self._raw.lstrip()
@@ -12113,8 +12158,14 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         tools: list[dict[str, Any]],
         call_index: int = 0,
         repair_unclosed_complete: bool = True,
+        send_schema_mismatch: bool = False,
     ) -> None:
         self._tools = tools
+        # A closed, readable call that does not agree with the schema: refuse
+        # it (the final parser then owns the turn), or send it as the model
+        # wrote it and let the client reject it. The translator asks for the
+        # second once it has sent a call, because no final parse follows.
+        self._send_schema_mismatch = bool(send_schema_mismatch)
         self._known = {name for tool in tools if (name := _tool_spec_name(tool))}
         self._call_index = int(call_index)
         self._repair_unclosed_complete = bool(repair_unclosed_complete)
@@ -12190,6 +12241,20 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         return self._remaining_text
 
     @property
+    def refused_block_end(self) -> int:
+        """Offset in ``raw_text`` just past this refused block, or -1 while
+        its closing tag has not arrived. Values the parser already consumed
+        are not searched: they can hold the closing tag as text."""
+        close = _find_casefold(self._buf, self._TOOL_CALL_CLOSE)
+        if close < 0:
+            return -1
+        return len(self._raw) - len(self._buf) + close + len(self._TOOL_CALL_CLOSE)
+
+    @property
+    def refused_reason_code(self) -> str:
+        return "unreadable_arguments" if self._name else "unrecognized_payload"
+
+    @property
     def in_known_tool_parameter(self) -> bool:
         if not (self._started and self._name and self._name in self._known):
             return False
@@ -12222,8 +12287,10 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 context=f"tool_call[{self._call_index}]",
             )
         except HTTPException as exc:
-            self._fallback_reason = _tool_protocol_reason(exc)
-            return []
+            # Only a closed call: a cut one that lacks arguments is a loss.
+            if not (self._send_schema_mismatch and self._stage == "closed"):
+                self._fallback_reason = _tool_protocol_reason(exc)
+                return []
         if not self._name_delta_emitted:
             deltas.append(
                 _tool_delta(
@@ -12264,6 +12331,13 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 open_match = self._FUNCTION_OPEN_SEARCH_RE.search(self._buf)
                 function_start = open_match.start() if open_match else -1
                 if function_start < 0:
+                    return deltas
+                if 0 <= _find_casefold(self._buf, self._TOOL_CALL_CLOSE) < (
+                    function_start
+                ):
+                    # This block closed without a function element: that
+                    # element belongs to the next block. The translator parses
+                    # this one on its own.
                     return deltas
                 function_end = self._buf.find(">", function_start)
                 if function_end < 0:
@@ -12402,6 +12476,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                     tool_close + len(self._TOOL_CALL_CLOSE) :
                 ]
                 self._buf = ""
+                self._stage = "closed"
                 return self._finish_call(deltas)
 
             return deltas
@@ -12468,6 +12543,12 @@ class _BufferedFallbackToolCallParser(_ToolCallStreamParser):
     def raw_text(self) -> str:
         return self._raw
 
+    @property
+    def refused_block_end(self) -> int:
+        """Offset in ``raw_text`` just past this refused block, -1 if open."""
+        closed = _find_casefold(self._raw, "</tool_call>") >= 0
+        return len(self._raw) if closed else -1
+
     def feed(self, text: str) -> list[dict[str, Any]]:
         self._raw += text
         return []
@@ -12492,6 +12573,14 @@ class _BufferedFallbackToolCallParser(_ToolCallStreamParser):
                 first_index=self._first_index,
             )
         )
+
+
+_TOOL_CALL_BEGUN_RE = re.compile(
+    r"\s*(?:<tool_call>\s*(?:<function[=\s]|\{)|<tool_calls?:|"
+    + re.escape(PYTHONIC_TOOL_CALL_START)
+    + r")",
+    re.IGNORECASE,
+)
 
 
 class _ToolAwareContentStreamTranslator:
@@ -12532,6 +12621,9 @@ class _ToolAwareContentStreamTranslator:
         self._emitted_tool_deltas = False
         self._suppressed_tool_markup = False
         self._deferred_content = ""
+        # Calls the model wrote after a sent call that no parser could read.
+        self.dropped_calls = 0
+        self.dropped_reason: str | None = None
 
     @property
     def has_tool_calls(self) -> bool:
@@ -12547,7 +12639,7 @@ class _ToolAwareContentStreamTranslator:
 
     @property
     def buffering_tool_call(self) -> bool:
-        return self._mode == "tool" or self._tool_parser is not None
+        return self._mode in {"tool", "skip"} or self._tool_parser is not None
 
     @property
     def tool_argument_in_progress(self) -> bool:
@@ -12638,6 +12730,16 @@ class _ToolAwareContentStreamTranslator:
             return []
         if field != "content" or self._mode == "passthrough":
             return [{field: text}]
+        if self._mode == "skip":
+            # Inside a refused block: only its closing tag matters.
+            self._pending += text
+            close = _find_casefold(self._pending, self._CLOSE_MARKER)
+            if close < 0:
+                self._pending = self._pending[-(len(self._CLOSE_MARKER) - 1) :]
+                return []
+            text = self._pending[close + len(self._CLOSE_MARKER) :]
+            self._pending = ""
+            self._mode = "done"
         if self._mode == "done":
             if self._suppress_remaining_tool_text:
                 return []
@@ -12840,6 +12942,9 @@ class _ToolAwareContentStreamTranslator:
     ) -> list[dict[str, Any]]:
         if self._mode == "tool":
             return self._tool_deltas_if_complete(final=True)
+        if self._mode == "skip":
+            self._pending = ""
+            return []
         if self._mode == "done":
             if self._suppress_tool_call_preamble and self.tool_calls:
                 self._deferred_content = ""
@@ -12903,7 +13008,88 @@ class _ToolAwareContentStreamTranslator:
             tools=self._tools,
             call_index=len(self.tool_calls or []),
             repair_unclosed_complete=self._repair_unclosed_complete,
+            send_schema_mismatch=bool(self.tool_calls),
         )
+
+    def _open_next_block(self, remaining: str) -> str | None:
+        """Leave the current block; return the text of the next one, if
+        ``remaining`` begins with it, for the parser this makes."""
+        self._tool_parser = None
+        idx = self._find_tool_start(remaining) if remaining else -1
+        if idx >= 0 and not remaining[:idx].strip():
+            self._tool_parser = self._make_tool_parser(remaining[idx:])
+            self.tool_parser_dialect = self._tool_parser.dialect
+            self._mode = "tool"
+            return remaining[idx:]
+        self._trailing += remaining
+        self._mode = "done"
+        return None
+
+    def _pass_refused_block(
+        self,
+        parser: _ToolCallStreamParser,
+        *,
+        final: bool,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Go past a block that was refused after an earlier call was sent.
+
+        The sent calls own the turn, so no final parse repairs a loss here:
+        the good calls behind this block must still go out, and a call that
+        is really lost is counted. Returns the deltas of the calls this block
+        gave after all and the text of the next block (see _open_next_block).
+        """
+        self._suppressed_tool_markup = True
+        self._tool_parser = None
+        raw = parser.raw_text
+        end = parser.refused_block_end
+        deltas: list[dict[str, Any]] = []
+        if isinstance(parser, _QwenXMLToolCallStreamParser):
+            dropped, code = 1, parser.refused_reason_code
+        elif end < 0:
+            dropped, code = 1, "unclosed"
+        else:
+            # JSON and the other dialects parse a block whole, and refuse it
+            # whole for one schema mismatch. The final parser reads the same
+            # text call by call.
+            deltas, dropped, code = self._reread_refused_block(raw[:end])
+        if end < 0 and final:
+            code = "unclosed"
+            if _TOOL_CALL_BEGUN_RE.match(raw) is None:
+                # A lone opener, or prose after it: no call was begun.
+                dropped = 0
+        if dropped:
+            self.dropped_calls += dropped
+            self.dropped_reason = self.dropped_reason or code
+        if end < 0:
+            self._mode = "skip"
+            self._pending = raw[-(len(self._CLOSE_MARKER) - 1) :]
+            return deltas, None
+        return deltas, self._open_next_block(raw[end:])
+
+    def _reread_refused_block(
+        self, block: str
+    ) -> tuple[list[dict[str, Any]], int, str]:
+        """(deltas, dropped calls, reason code) of the final parser's reading."""
+        extraction = omlx_parse_tool_calls(block, self._tokenizer, self._tools)
+        calls: list[dict[str, Any]] = []
+        dropped = int(extraction.dropped_calls)
+        for call in extraction.tool_calls or []:
+            # The bare "name(...)" reading invents a "_raw" argument.
+            if str(call["function"]["arguments"]).startswith('{"_raw":'):
+                dropped += 1
+            else:
+                calls.append(call)
+        if not calls:
+            dropped = max(1, dropped)
+        deltas = list(
+            _stream_tool_call_deltas(
+                calls,
+                argument_chunk_chars=self._argument_chunk_chars,
+                first_index=len(self.tool_calls or []),
+            )
+        )
+        self.tool_calls = (self.tool_calls or []) + calls
+        return deltas, dropped, extraction.dropped_reason or "unrecognized_payload"
 
     def _tool_deltas_if_complete(self, *, final: bool) -> list[dict[str, Any]]:
         if self._tool_parser is None:
@@ -12926,34 +13112,26 @@ class _ToolAwareContentStreamTranslator:
             chunk = ""
             if self._tool_parser.fallback_reason:
                 self.fallback_reason = self._tool_parser.fallback_reason
-                return self._fallback_raw_tool_text_as_content(
+                if self.tool_calls:
+                    passed, next_block = self._pass_refused_block(
+                        self._tool_parser, final=final
+                    )
+                    deltas.extend(passed)
+                    if next_block is None:
+                        return deltas
+                    chunk = next_block
+                    continue
+                return deltas + self._fallback_raw_tool_text_as_content(
                     self._tool_parser.raw_text,
                     emitted_tool_deltas=bool(deltas) or self._emitted_tool_deltas,
                 )
             if self._tool_parser.tool_calls:
-                self.tool_calls = (self.tool_calls or []) + self._tool_parser.tool_calls
-                if self._suppress_tool_call_preamble:
-                    self._deferred_content = ""
-                remaining = getattr(self._tool_parser, "remaining_text", "")
-                self._tool_parser = None
-                if not remaining:
-                    self._mode = "done"
+                next_block = self._take_parsed_calls(self._tool_parser)
+                if next_block is None:
                     return deltas
-                idx = self._find_tool_start(remaining)
-                if idx >= 0 and not remaining[:idx].strip():
-                    self._tool_parser = self._make_tool_parser(remaining[idx:])
-                    self.tool_parser_dialect = self._tool_parser.dialect
-                    chunk = remaining[idx:]
-                    self._mode = "tool"
-                    continue
-                self._trailing += remaining
-                self._mode = "done"
-                return deltas
-            if (
-                not final
-                and _find_casefold(self._tool_parser.raw_text, self._CLOSE_MARKER) >= 0
-                and _find_casefold(self._tool_parser.raw_text, "<function=") < 0
-            ):
+                chunk = next_block
+                continue
+            if not final and self._closed_without_function(self._tool_parser.raw_text):
                 buffered_deltas = self._complete_buffered_tool_call(
                     self._tool_parser.raw_text,
                     emitted_tool_deltas=bool(deltas) or self._emitted_tool_deltas,
@@ -12970,30 +13148,14 @@ class _ToolAwareContentStreamTranslator:
                     self._emitted_tool_deltas = True
                 deltas.extend(final_deltas)
             if self._tool_parser.tool_calls:
-                self.tool_calls = (self.tool_calls or []) + self._tool_parser.tool_calls
-                if self._suppress_tool_call_preamble:
-                    self._deferred_content = ""
-                remaining = getattr(self._tool_parser, "remaining_text", "")
-                self._tool_parser = None
-                if not remaining:
-                    self._mode = "done"
+                next_block = self._take_parsed_calls(self._tool_parser)
+                if next_block is None:
                     return deltas
-                idx = self._find_tool_start(remaining)
-                if idx >= 0 and not remaining[:idx].strip():
-                    self._tool_parser = self._make_tool_parser(remaining[idx:])
-                    self.tool_parser_dialect = self._tool_parser.dialect
-                    chunk = remaining[idx:]
-                    self._mode = "tool"
-                    continue
-                self._trailing += remaining
-                self._mode = "done"
-                return deltas
+                chunk = next_block
+                continue
             if self._tool_parser.fallback_reason:
-                self.fallback_reason = self._tool_parser.fallback_reason
-                return deltas + self._fallback_raw_tool_text_as_content(
-                    self._tool_parser.raw_text,
-                    emitted_tool_deltas=bool(deltas) or self._emitted_tool_deltas,
-                )
+                # The top of the loop owns a refusal.
+                continue
             buffered = _BufferedFallbackToolCallParser(
                 tools=self._tools,
                 argument_chunk_chars=self._argument_chunk_chars,
@@ -13015,14 +13177,31 @@ class _ToolAwareContentStreamTranslator:
                 return deltas + buffered_deltas
             if buffered.fallback_reason:
                 self.fallback_reason = buffered.fallback_reason
-                return deltas + self._fallback_raw_tool_text_as_content(
-                    buffered.raw_text,
-                    emitted_tool_deltas=bool(deltas) or self._emitted_tool_deltas,
-                )
+            if self.tool_calls:
+                passed, next_block = self._pass_refused_block(buffered, final=True)
+                deltas.extend(passed)
+                if next_block is None:
+                    return deltas
+                chunk = next_block
+                continue
             return deltas + self._fallback_raw_tool_text_as_content(
                 buffered.raw_text,
                 emitted_tool_deltas=bool(deltas) or self._emitted_tool_deltas,
             )
+
+    def _take_parsed_calls(self, parser: _ToolCallStreamParser) -> str | None:
+        """Adopt a finished block's calls; return the text of the next block."""
+        self.tool_calls = (self.tool_calls or []) + (parser.tool_calls or [])
+        if self._suppress_tool_call_preamble:
+            self._deferred_content = ""
+        return self._open_next_block(getattr(parser, "remaining_text", ""))
+
+    def _closed_without_function(self, raw_text: str) -> bool:
+        close = _find_casefold(raw_text, self._CLOSE_MARKER)
+        if close < 0:
+            return False
+        function = _find_casefold(raw_text, "<function=")
+        return function < 0 or close < function
 
     def _complete_buffered_tool_call(
         self,
@@ -13041,7 +13220,7 @@ class _ToolAwareContentStreamTranslator:
         # next one ("</tool_call><" when a model streams its calls token by
         # token): parse up to the last close and keep the rest, so the next
         # block is not lost (it streamed as plain content before).
-        close_at = raw_text.lower().rfind(self._CLOSE_MARKER.lower())
+        close_at = raw_text.lower().rfind(self._CLOSE_MARKER)
         tail = ""
         if close_at >= 0:
             end = close_at + len(self._CLOSE_MARKER)
@@ -13062,23 +13241,30 @@ class _ToolAwareContentStreamTranslator:
             if self._suppress_tool_call_preamble:
                 self._deferred_content = ""
             self._mode = "done"
-            if tail:
-                self._trailing += tail
-                idx = self._find_tool_start(self._trailing)
-                if idx >= 0 and not self._trailing[:idx].strip():
-                    self._pending = self._trailing[idx:]
-                    self._trailing = ""
-                    self._mode = "tool"
-                    return buffered_deltas + self._tool_deltas_if_complete(final=False)
-            return buffered_deltas
+            return buffered_deltas + self._resume_with_tail(tail)
         if buffered.fallback_reason:
             self.fallback_reason = buffered.fallback_reason
         else:
             self.fallback_reason = "unrecognized <tool_call> payload"
+        if self.tool_calls:
+            passed, _next = self._pass_refused_block(buffered, final=False)
+            return passed + self._resume_with_tail(tail)
         return self._fallback_raw_tool_text_as_content(
             raw_text,
             emitted_tool_deltas=emitted_tool_deltas,
         )
+
+    def _resume_with_tail(self, tail: str) -> list[dict[str, Any]]:
+        if not tail:
+            return []
+        self._trailing += tail
+        idx = self._find_tool_start(self._trailing)
+        if idx < 0 or self._trailing[:idx].strip():
+            return []
+        self._pending = self._trailing[idx:]
+        self._trailing = ""
+        self._mode = "tool"
+        return self._tool_deltas_if_complete(final=False)
 
 
 def _template_tool_call(tool_call: dict[str, Any]) -> dict[str, Any]:
@@ -28419,6 +28605,10 @@ PUBLIC_MTPLX_STATS_KEYS = (
     # Stamped only when a length cap cut a tool-call turn (#196/#197), so
     # quiet envelopes stay byte-stable.
     "tool_calls_truncated_by_length",
+    # Stamped only when the reply held a call that no parser could read: the
+    # count and a fixed reason code, never the model's text.
+    "tool_calls_dropped",
+    "tool_calls_dropped_reason",
     "raw_tool_markup_suppressed",
     # Stamped only when a suppressed (unexecuted) tool call got its visible
     # truth notice (#349), so quiet envelopes stay byte-stable.
@@ -28638,6 +28828,8 @@ def _merge_final_bridge_stats_into_latest_metrics(
         "tool_parse_status",
         "tool_calls_emitted",
         "tool_calls_truncated_parallel_disabled",
+        "tool_calls_dropped",
+        "tool_calls_dropped_reason",
         "tool_parse_success",
         "tool_parse_fallback",
         "tool_parse_fallback_reason",
@@ -37022,34 +37214,21 @@ class _ThinkingContentStreamSplitter:
         a code fence, and the opener is shaped like a call. "<tool_call>" must
         be followed by a JSON object or a "<function=" element; a bare
         "<function=NAME>" must name a declared tool when the names are known.
+        In the middle of a line only the exact native shape is a call (see
+        _midline_call_verdict).
         """
         if self._no_tools_declared:
             # No tools declared: nothing the model writes can be a call.
             return "text"
-        if self._think_line_has_text or self._think_fence_open:
+        if self._think_fence_open:
             return "text"
         pending = self._pending
         lower = pending.lower()
         undecided = "text" if final else "hold"
+        if self._think_line_has_text:
+            return self._midline_call_verdict(pending, lower, undecided)
         if lower.startswith("<function="):
-            rest = pending[len("<function=") :]
-            match = re.match(r"([^\s<>]+)\s*>", rest)
-            if match is None:
-                name_so_far = re.match(r"[^\s<>]*\s*", rest)
-                complete_prefix = name_so_far is not None and name_so_far.end() == len(
-                    rest
-                )
-                if complete_prefix and len(rest) <= self._CALL_FUNCTION_NAME_MAX:
-                    return undecided
-                return "text"
-            name = match.group(1).strip("\"'")
-            if len(name) > self._CALL_FUNCTION_NAME_MAX:
-                return "text"
-            if self._tool_names is None:
-                return "call"
-            if _canonical_tool_name_among(name, self._tool_names) is not None:
-                return "call"
-            return "text"
+            return self._function_opener_verdict(pending, undecided)
         rest = pending[len("<tool_call") :]
         if not rest:
             return undecided
@@ -37069,6 +37248,54 @@ class _ThinkingContentStreamSplitter:
         if "<function=".startswith(body_lower):
             return undecided
         return "text"
+
+    def _function_opener_verdict(self, text: str, undecided: str) -> str:
+        """Judge ``text``, which begins with "<function=", by its name."""
+        rest = text[len("<function=") :]
+        match = re.match(r"([^\s<>]+)\s*>", rest)
+        if match is None:
+            name_so_far = re.match(r"[^\s<>]*\s*", rest)
+            complete_prefix = name_so_far is not None and name_so_far.end() == len(
+                rest
+            )
+            if complete_prefix and len(rest) <= self._CALL_FUNCTION_NAME_MAX:
+                return undecided
+            return "text"
+        name = match.group(1).strip("\"'")
+        if len(name) > self._CALL_FUNCTION_NAME_MAX:
+            return "text"
+        if self._tool_names is None:
+            return "call"
+        if _canonical_tool_name_among(name, self._tool_names) is not None:
+            return "call"
+        return "text"
+
+    def _midline_call_verdict(self, pending: str, lower: str, undecided: str) -> str:
+        """Judge an opener with text before it on its line.
+
+        The model does end a sentence and open a call on the same line. Kept
+        as prose, that opener left its "<function=NAME>" line to end the
+        thinking, and the call reached the parser without its envelope. So
+        "<tool_call>", a newline and "<function=NAME>" with a declared name is
+        a call; anything else here is text about the markup.
+        """
+        opener = "<tool_call>\n"
+        shape = opener + "<function="
+        if self._tool_names is None or self._in_inline_code():
+            return "text"
+        if not lower.startswith(shape):
+            return undecided if shape.startswith(lower) else "text"
+        return self._function_opener_verdict(pending[len(opener) :], undecided)
+
+    def _in_inline_code(self) -> bool:
+        """True when the reasoning line so far leaves a backtick open."""
+        ticks = 0
+        for piece in reversed(self._reasoning_accumulated):
+            _before, newline, line = piece.rpartition("\n")
+            ticks += line.count("`")
+            if newline:
+                break
+        return ticks % 2 == 1
 
     @classmethod
     def _tool_control_marker_index(cls, text: str) -> int:
@@ -44854,6 +45081,58 @@ def create_app(state: ServerState) -> FastAPI:
                             chunks.append(delta_payload_chunk(delta))
                     return chunks
 
+                def note_dropped_tool_calls(
+                    stats: dict[str, Any], *, dropped: int, reason: str | None
+                ) -> list[str]:
+                    """Stats, log line and client notice for lost tool calls."""
+                    if dropped <= 0:
+                        return []
+                    _record_dropped_tool_calls(
+                        stats,
+                        dropped=dropped,
+                        reason=reason,
+                        response_id=response_id,
+                    )
+                    if not stats.get("tool_calls_emitted"):
+                        # Every call failed: the fallback below owns the turn.
+                        return []
+                    stats["tool_parse_status"] = "partial"
+                    if suppress_stream_tool_preamble:
+                        # These clients get no content in a tool turn.
+                        return []
+                    notice = _dropped_tool_calls_notice(dropped)
+                    sent = "".join(history_content_chunks)
+                    if sent.strip():
+                        newlines = len(sent) - len(sent.rstrip("\n"))
+                        notice = "\n" * max(0, 2 - newlines) + notice
+                    stats["unexecuted_tool_call_notice"] = True
+                    delta = {"content": notice}
+                    remember_stream_delta(delta)
+                    return [delta_payload_chunk(delta)]
+
+                def lost_tool_calls(extraction: Any | None) -> tuple[int, str | None]:
+                    """(count, reason code) from the parser whose calls went out."""
+                    source = (
+                        content_tool_translator
+                        if streamed_assistant_tool_calls
+                        else extraction
+                    )
+                    if source is None or (
+                        single_tool_call_stream and tool_calls_were_sent(extraction)
+                    ):
+                        # One call per turn: the others are cut, not lost.
+                        return 0, None
+                    return (
+                        int(getattr(source, "dropped_calls", 0) or 0),
+                        getattr(source, "dropped_reason", None),
+                    )
+
+                def tool_calls_were_sent(extraction: Any | None) -> bool:
+                    return bool(
+                        streamed_assistant_tool_calls
+                        or getattr(extraction, "tool_calls", None)
+                    )
+
                 def drain_stream_tokens(
                     tokens: list[int],
                     *,
@@ -45484,6 +45763,7 @@ def create_app(state: ServerState) -> FastAPI:
                             stats["early_tool_cancel_used"] = bool(
                                 early_tool_cancel_used
                             )
+                            dropped_notice_chunks: list[str] = []
                             if extraction is not None:
                                 stats["tool_parser_source"] = (
                                     "streaming_translator"
@@ -45497,6 +45777,19 @@ def create_app(state: ServerState) -> FastAPI:
                                 )
                                 stats["tool_calls_emitted"] = len(
                                     assistant_tool_calls or []
+                                )
+                                dropped_calls, dropped_reason = lost_tool_calls(
+                                    extraction
+                                )
+                                if (
+                                    not dropped_calls
+                                    and stats["tool_parse_status"] == "partial"
+                                ):
+                                    stats["tool_parse_status"] = "parsed"
+                                dropped_notice_chunks = note_dropped_tool_calls(
+                                    stats,
+                                    dropped=dropped_calls,
+                                    reason=dropped_reason,
                                 )
                                 if not bool(
                                     (request_observability or {}).get("warmup")
@@ -45663,6 +45956,8 @@ def create_app(state: ServerState) -> FastAPI:
                                         argument_chunk_chars=stream_interval,
                                     ):
                                         yield mark_sse_sent(delta_payload_chunk(delta))
+                                for chunk in dropped_notice_chunks:
+                                    yield mark_sse_sent(chunk)
                                 _record_tool_parse_event(
                                     state,
                                     event="tool_parse_success",
@@ -46140,6 +46435,13 @@ def create_app(state: ServerState) -> FastAPI:
                                         "hidden_generation_repair_used": False,
                                     },
                                 }
+                                dropped_calls, dropped_reason = lost_tool_calls(None)
+                                for chunk in note_dropped_tool_calls(
+                                    generated["stats"],
+                                    dropped=dropped_calls,
+                                    reason=dropped_reason,
+                                ):
+                                    yield mark_sse_sent(chunk)
                                 generated = attach_response_observability(generated)
                                 _attach_dashboard_progress_stats(
                                     state,
@@ -46525,6 +46827,18 @@ def create_app(state: ServerState) -> FastAPI:
             generated["stats"]["tool_parser_source"] = extraction.parser_source
             generated["stats"]["tool_parse_status"] = extraction.status
             generated["stats"]["tool_calls_emitted"] = len(tool_calls or [])
+            dropped_calls = int(getattr(extraction, "dropped_calls", 0) or 0)
+            if tool_calls and _request_parallel_tool_calls(request) is False:
+                # One call per turn: the others are cut, not lost.
+                dropped_calls = 0
+                if extraction.status == "partial":
+                    generated["stats"]["tool_parse_status"] = "parsed"
+            _record_dropped_tool_calls(
+                generated["stats"],
+                dropped=dropped_calls,
+                reason=getattr(extraction, "dropped_reason", None),
+                response_id=response_id,
+            )
             generated["stats"]["raw_tool_markup_suppressed"] = bool(
                 extraction.raw_tool_markup_suppressed
             )
@@ -46532,6 +46846,7 @@ def create_app(state: ServerState) -> FastAPI:
                 (request_observability or {}).get("warmup")
             ) and not _server_console_enabled(state):
                 tool_event = _tool_calls_log_line(extraction, request_observability)
+                tool_event["status"] = generated["stats"]["tool_parse_status"]
                 tool_event["calls"] = len(tool_calls or [])
                 tool_event["names"] = _tool_call_names(tool_calls)
                 tool_event["finish_reason"] = _tool_event_finish_reason(
@@ -46569,6 +46884,11 @@ def create_app(state: ServerState) -> FastAPI:
                 if extraction is not None and extraction.cleaned_text
                 else ""
             )
+            if dropped_calls > 0:
+                assistant_content = _append_unexecuted_tool_notice(
+                    assistant_content, _dropped_tool_calls_notice(dropped_calls)
+                )
+                generated["stats"]["unexecuted_tool_call_notice"] = True
             generated["stats"]["first_visible_kind"] = (
                 "text" if assistant_content else "tool_call"
             )
