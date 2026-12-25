@@ -2203,3 +2203,51 @@ def test_the_sentence_in_front_of_a_refused_call_stays(monkeypatch):
     for reply in _run_all(monkeypatch, f"Plan.\n{cut}{BASH}", thinking=True):
         assert _reported(reply)
         assert f"{reply.reasoning}|{reply.content}".count("Plan.") == 1
+
+
+def test_loose_closing_tags_behind_a_draft(monkeypatch):
+    draft = f"A sample:\n{BASH}\nThe end is:\n{CLOSE}\nok"
+    for reply in _run_all(monkeypatch, f"{draft}</think>{BASH}", thinking=True):
+        assert reply.calls == [RUN]
+        assert _lost(reply) == (None, None, None)
+        assert "not run" not in reply.content
+        assert reply.stats["tool_calls_left_in_reasoning"] == 1
+    # The closing tags in a code example: the marks behind them only end it.
+    shape = f"<tool_call>\n<function>\n<parameter=KEY>\nVALUE\n{CLOSE}"
+    short = f"<tool_call>...{CLOSE}"
+    bare = BASH.removeprefix("<tool_call>\n")
+    examples = [
+        *(f"{BASH}\nIt ends:\n```\n{CLOSE}\n```{end}" for end in ("", "\n\n", ".")),
+        f"{BASH}\nIt ends:\n```xml\n{CLOSE}\n```",
+        f"{BASH}\nIt ends:\n  ```\n  {CLOSE}\n  ```",
+        f"```\n{BASH}\n```\nIt ends:\n```\n{CLOSE}\n```",
+        f"{BASH}\nIt ends with `{CLOSE}`.",
+        *(f"{BASH}\nOr:\n```\n{form}\n```" for form in (bare, shape, short)),
+        f"{BASH}\nOr `<tool_call><function>...{CLOSE}`.",
+        *(f"```\n{w(value).rstrip()}\n```" for value in (f"a\n{BASH}\nb", f"a\n{CLOSE}\nb")),
+    ]
+    for example in examples:
+        text = f"A sample:\n{example}\n</think>{GOOD}"
+        for reply in _run_all(monkeypatch, text, thinking=True):
+            assert reply.calls == [READ], example
+            assert _lost(reply) == (None, None, None), example
+    # The same closing tags at the end of the thinking: a real write whose value
+    # held those tags. It is lost, so it is reported.
+    # Marks or a lone tag behind its real end are no prose.
+    lost = w(f"text\n{CLOSE}\nrest").rstrip()
+    tails = ("", ".", "\n```", "\n---", "\n<tool_call>", "\n</tool_call>", "\n\U0001f446")
+    fenced = w(f"Use this:\n```\n{CLOSE}\nrest").rstrip()
+    cases = [(lost, tail) for tail in tails]
+    # A fence that the value or the plan opened is no sign of an example.
+    cases += [(fenced, "\n```"), (f"```\ncode\n```\n{lost}", "\n```")]
+    for call, tail in cases:
+        text = f"Plan.\n{call}{tail}\n</think>{GOOD}"
+        for reply in _run_all(monkeypatch, text, thinking=True):
+            assert reply.calls == [READ], tail
+            assert _reported(reply), tail
+    # A real call whose value held an example and "</think>" is still reported.
+    real = w(f"{BASH}\n</think>\nthe rest")
+    for tail in ("", GOOD):
+        for reply in _run_all(monkeypatch, f"Plan.\n{real}{tail}", thinking=True):
+            assert not [call for call in reply.calls if call[0] != "read"]
+            assert _reported(reply)

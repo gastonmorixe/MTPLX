@@ -94,6 +94,7 @@ _CLOSING_TAGS_RE = re.compile(
     r"</parameter>\s*</function>\s*</tool_call>", re.IGNORECASE
 )
 _REST_OF_CALL_RE = re.compile(r"</parameter>\s*</function>", re.IGNORECASE)
+_FENCE_RE = re.compile(r"^[ \t]*```", re.MULTILINE)
 _END_RE = re.compile(r"\s*\Z")
 _TEXT_RE = re.compile(r"\S")
 _THINK_CLOSE_RE = re.compile(r"</think\s*>", re.IGNORECASE)
@@ -1185,6 +1186,22 @@ def has_rest_of_a_call(text: str) -> bool:
     return _REST_OF_CALL_RE.search(_without_inline_code(rest)) is not None
 
 
+def _ends_a_code_example(
+    text: str, end: int, blocks: Collection[tuple[str, int, int]]
+) -> bool:
+    """True when the marks at ``end`` close a code fence or inline code that was
+    opened in front of them. What a value in ``blocks`` opens does not count."""
+    front, position = "", 0
+    for _name, start, stop in blocks:
+        front += text[position:start] + "\n"
+        position = stop
+    front += text[position:end]
+    behind = text[end:]
+    if behind.startswith("`") and not behind.startswith("```"):
+        return "`" in front
+    return bool(_FENCE_RE.search(behind)) and len(_FENCE_RE.findall(front)) % 2 == 1
+
+
 def lost_calls_in_reasoning(
     text: str, *, answered: bool, closed: bool = False, names: Collection[str] = ()
 ) -> int:
@@ -1214,13 +1231,18 @@ def lost_calls_in_reasoning(
         rest = text[end : end + 256].lstrip()
         if (not rest or _OPEN_RE.match(rest)) and not (closed and answered):
             lost += 1
-    if not lost and (
-        not answered
-        # The rest of a real call whose value held an example.
-        or len(_CLOSING_TAGS_RE.findall(text)) > len(blocks)
-    ):
-        lost = 1
-    return lost
+    # More closing tags than blocks: the rest of a real call whose value held an
+    # example. In a closed thinking, only marks or lone tags can stand behind
+    # them. With prose behind them, or in a code example, they are only text
+    # about the format.
+    closers = [found.end() for found in _CLOSING_TAGS_RE.finditer(text)]
+    rest = len(closers) > len(blocks) and (
+        not closed
+        or not is_prose(text[closers[-1] :])
+        and closers[-1] not in {end for _, _, end in blocks}
+        and not _ends_a_code_example(text, closers[-1], blocks)
+    )
+    return lost or int(not answered or rest)
 
 
 def value_closed(text: str, start: int, end: int) -> bool:
