@@ -86,6 +86,7 @@ _REST_OF_CALL_RE = re.compile(r"</parameter>\s*</function>", re.IGNORECASE)
 _END_RE = re.compile(r"\s*\Z")
 _TEXT_RE = re.compile(r"\S")
 _THINK_CLOSE_RE = re.compile(r"</think\s*>", re.IGNORECASE)
+_THINK_THEN_CALL_RE = re.compile(r"(?:</think\s*>\s*)+<tool_call>", re.IGNORECASE)
 _CALL_LAYOUT_RE = re.compile(
     r"<tool_call>[ \t]*\n\s*<function=[^<>\s]+>[ \t]*\n", re.IGNORECASE
 )
@@ -668,6 +669,7 @@ def read_native_turn(
     model_ended: bool = True,
     repair_unclosed: bool = True,
     names: Collection[str] = (),
+    thinking: bool = True,
 ) -> NativeTurn:
     """Read ``text`` from its first native opener to the end of the turn.
 
@@ -706,6 +708,18 @@ def read_native_turn(
                 position = end
                 continue
         if (think := _THINK_CLOSE_RE.match(text, start)) is not None:
+            if (
+                not thinking
+                and blocks
+                and blocks[-1].can_be_cut
+                and _THINK_THEN_CALL_RE.match(text, start)
+            ):
+                # Without thinking, the model does not close it. The tag is
+                # then text of a value, and that value was cut.
+                refusal = _Refusal(
+                    blocks.pop().start, MARKUP_IN_VALUE, "think tag behind a value"
+                )
+                break
             position = think.end()  # A lone tag between two calls is no text.
             continue
         if _OPEN_RE.match(text, start) is None:
@@ -789,6 +803,12 @@ def read_native_turn(
         or bool(names and name and convert(name, {})[0] not in names)
         # Such a value in front of a refusal can be the cut one.
         or any(block.may_be_cut() for block in blocks)
+        # The real end of a cut call can stand behind the refusal. With a tag in
+        # any value, the cut one can also be a value in front that names none.
+        or (
+            any(block.names_a_tag() for block in blocks)
+            and _PARAMETER_CLOSE_RE.search(text, refusal.start) is not None
+        )
     )
     if orphan and model_ended:
         # Some value before this point was cut. The first block with a value
@@ -798,15 +818,6 @@ def read_native_turn(
         for index, block in enumerate(blocks):
             if block.can_be_cut:
                 start = block.start
-                del blocks[index:]
-                break
-    elif model_ended and _PARAMETER_CLOSE_RE.search(text, refusal.start):
-        # The real end of a cut call can stand behind the refusal. A value that
-        # names a tag can then be the cut one: the calls in front of it are safe.
-        for index, block in enumerate(blocks):
-            if block.names_a_tag():
-                turn.reason, turn.declared = MARKUP_IN_VALUE, ()
-                start, orphan = block.start, True
                 del blocks[index:]
                 break
     turn.calls = [block.call for block in blocks if block.call]

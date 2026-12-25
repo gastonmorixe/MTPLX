@@ -1249,10 +1249,14 @@ def test_the_runaway_guard_does_not_count_text_behind_a_call(monkeypatch):
 
 def test_a_lone_think_closer_between_two_calls_is_skipped(monkeypatch):
     text = f"{GOOD}</think>\n\n{BASH}"
-    for start in ("", "Plan.\n</think>\n\n"):
-        for reply in _run_all(monkeypatch, start + text, thinking=bool(start)):
-            assert reply.calls == [READ, RUN]
-            assert _lost(reply) == (None, None, None)
+    for reply in _run_all(monkeypatch, "Plan.\n</think>\n\n" + text, thinking=True):
+        assert reply.calls == [READ, RUN]
+        assert _lost(reply) == (None, None, None)
+    # With thinking off, the tag is a sign that the value in front was cut.
+    for reply in _run_all(monkeypatch, text):
+        assert reply.calls == []
+        assert _lost(reply) == (1, True, "markup_in_value")
+        assert _reported(reply)
 
 
 def test_a_good_call_before_a_refused_one_still_goes_out(monkeypatch):
@@ -1657,3 +1661,49 @@ def test_a_cut_write_that_names_a_tag_in_front_of_a_bad_call_is_refused(monkeypa
         for reply in _run_all(monkeypatch, GOOD + w(f"{tag}\n{CLOSE}\n{behind}")):
             assert reply.calls in ([READ], [])
             assert _reported(reply)
+
+
+@pytest.mark.parametrize("value", ["", "plain text"], ids=["empty", "text"])
+@pytest.mark.parametrize(
+    "behind",
+    [GOOD, OPEN_READ, UNREADABLE_READ, BASH, f"{BASH}\nmore text\n{CUT_BASH}"],
+    ids=["read", "open", "unreadable", "example", "two examples"],
+)
+def test_without_thinking_a_think_tag_behind_a_call_shows_a_cut(monkeypatch, value, behind):
+    for end in ("", f"\n{CLOSE}"):
+        text = f"{GOOD}{w(value)}\n</think>\n{behind}{end}"
+        for reply in _run_all(monkeypatch, text):
+            # With orphan closing tags behind it, the first call is refused too.
+            assert reply.calls in ([READ], [])
+            assert _reported(reply)
+
+
+def test_without_thinking_calls_that_cannot_be_cut_stay(monkeypatch):
+    now, tools = _call("now"), [*TOOLS, _tool("now", {})]
+    whole = json_write("plain text")
+    write = ("write", {"path": "/d.md", "content": "plain text"})
+    for text, calls in (
+        (GOOD + BASH, [READ, RUN]),  # no tag between the calls
+        (f"{now}\n</think>\n{BASH}", [("now", {}), RUN]),  # no value
+        (f"{whole}\n</think>\n{BASH}", [write, RUN]),  # JSON shows its own end
+        (f"{GOOD}</think>", [READ]),  # no call behind the tag
+    ):
+        for reply in _run_all(monkeypatch, text, tools=tools):
+            assert reply.calls == calls
+            assert _lost(reply) == (None, None, None)
+
+
+def test_a_cut_write_in_front_of_a_value_that_names_a_tag_is_refused(monkeypatch):
+    tag = _call("write", path="/t", content="see <tool_call> tag")
+    bogus = _call("bash", command="ls", bogus="z")
+    key = _call("bash", command="<parameter=KEY>\n\n<parameter=path>\n/x\n</parameter>")
+    extra = _call("read", path="/b", x="y")
+    for text in (
+        f"{w('x')}\n{tag}\n{bogus}",
+        f"{GOOD}{w('x')}\n{tag}\n{bogus}",
+        f"{w('')}\n{key}\n{extra}",
+    ):
+        for start in ("", "Plan.\n</think>\n\n"):
+            for reply in _run_all(monkeypatch, start + text, thinking=bool(start)):
+                assert reply.calls == []
+                assert _reported(reply)

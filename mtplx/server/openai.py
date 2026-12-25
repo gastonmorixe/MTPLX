@@ -9339,6 +9339,7 @@ def _extract_turn_tool_calls(
         # _tool_extraction_text_parts split the thinking as the stream does.
         thinking_is_text=thinking_enabled,
         thinking_closed=thinking_closed,
+        thinking=thinking_enabled,
     )
 
 
@@ -12979,6 +12980,7 @@ class _ToolAwareContentStreamTranslator:
         repair_unclosed_complete: bool = True,
         suppress_tool_call_preamble: bool = False,
         single_call: bool = False,
+        thinking: bool = True,
     ) -> None:
         self._tools = tools
         # The text from the first "<tool_call>" on, held until the turn ends:
@@ -12987,6 +12989,7 @@ class _ToolAwareContentStreamTranslator:
         self._sent_text = False
         # The strict reader read the turn, and its text went to the client.
         self.native_turn_read = False
+        self._thinking = bool(thinking)
         self._single_call = bool(single_call)
         self._one_call_per_turn = bool(single_call)
         self._first_close_seen = False
@@ -13250,6 +13253,7 @@ class _ToolAwareContentStreamTranslator:
             first,
             _native_call_converter(self._tools),
             names=_tool_names(self._tools),
+            thinking=self._thinking,
         )
         if not turn or not turn.calls or turn.lost or turn.mismatch:
             self._single_call = False
@@ -13287,6 +13291,7 @@ class _ToolAwareContentStreamTranslator:
             model_ended=model_ended,
             repair_unclosed=self._repair_unclosed_complete and final_parse_follows,
             names=_tool_names(self._tools),
+            thinking=self._thinking,
         )
         if self._one_call_per_turn:
             del turn.calls[1:]
@@ -44228,6 +44233,7 @@ def create_app(state: ServerState) -> FastAPI:
                         repair_unclosed_complete=repair_unclosed_calls,
                         suppress_tool_call_preamble=suppress_stream_tool_preamble,
                         single_call=single_tool_call_stream,
+                        thinking=thinking_enabled,
                     )
                     # Forced final-answer turns stream sanitized visible text
                     # through the buffered marker path; the tool-call

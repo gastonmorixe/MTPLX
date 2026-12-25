@@ -872,6 +872,7 @@ def parse_tool_calls(
     convert: Convert | None = None,
     model_ended: bool = True,
     repair_unclosed: bool = True,
+    thinking: bool = True,
 ) -> ToolCallExtraction:
     native = native_turn_text(text or "")
     if native is not None:
@@ -883,6 +884,7 @@ def parse_tool_calls(
             model_ended=model_ended,
             repair_unclosed=repair_unclosed,
             names=_allowed_tool_names(tools),
+            thinking=thinking,
         )
         return ToolCallExtraction(
             cleaned_text=(turn.before + turn.after).strip(),
@@ -1132,6 +1134,7 @@ def extract_tool_calls_with_thinking(
     repair_unclosed: bool = True,
     thinking_is_text: bool = False,
     thinking_closed: bool = False,
+    thinking: bool = True,
 ) -> ToolCallExtraction:
     """``thinking_is_text``: the splitter already moved each native call that
     begins in the thinking into ``regular_content``. ``thinking_closed``:
@@ -1140,6 +1143,7 @@ def extract_tool_calls_with_thinking(
         "convert": convert,
         "model_ended": model_ended,
         "repair_unclosed": repair_unclosed,
+        "thinking": thinking,
     }
     result = parse_tool_calls(regular_content, tokenizer, tools, **options)
     cleaned_thinking = sanitize_tool_call_markup(thinking_content, tokenizer)
