@@ -91,12 +91,12 @@ def test_every_call_with_a_union_typed_id_arrives_in_order() -> None:
 
 
 @pytest.mark.parametrize("tokenizer", [NATIVE, None], ids=["native", "own"])
-def test_unreadable_call_between_good_calls_is_reported(tokenizer) -> None:
+def test_nothing_is_sent_from_an_unreadable_call_on(tokenizer) -> None:
     text = "\n".join([call("read", path="/a"), UNREADABLE, call("read", path="/b")])
     result = parse_tool_calls(text, tokenizer, TOOLS)
-    assert sent(result) == [("read", {"path": "/a"}), ("read", {"path": "/b"})]
+    assert sent(result) == [("read", {"path": "/a"})]
     assert result.status == "partial"
-    assert result.dropped_calls == 1
+    assert result.dropped_calls == 2
     assert result.dropped_reason == "unreadable_arguments"
 
 

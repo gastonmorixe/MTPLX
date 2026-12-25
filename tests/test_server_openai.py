@@ -7261,6 +7261,8 @@ def test_tools_declared_first_turn_reasoning_only_stop_repairs_instead_of_empty(
 
 
 def test_streaming_tool_call_finishes_without_waiting_for_model_eos(monkeypatch):
+    # The server does not stop the model behind a call: the text there shows
+    # whether a value was cut (tests/test_native_tool_turn.py).
     state = _fake_state()
     state.runtime.tokenizer = CaptureTokenizer()
     state.args.stats_footer = False
@@ -7302,7 +7304,7 @@ def test_streaming_tool_call_finishes_without_waiting_for_model_eos(monkeypatch)
     assert "trailing text" not in body
     final = [payload for payload in payloads if payload["choices"][0]["finish_reason"]]
     assert final[-1]["choices"][0]["finish_reason"] == "tool_calls"
-    assert final[-1]["mtplx_stats"]["early_tool_cancel_used"] is True
+    assert final[-1]["mtplx_stats"]["early_tool_cancel_used"] is False
     assert final[-1]["mtplx_stats"]["tool_parser_source"] == "streaming_translator"
 
 
@@ -7324,7 +7326,7 @@ def test_early_tool_cancel_survives_a_producer_gap_longer_than_the_queue_poll(
         "<function=session_status>\n"
         "</function>\n"
         "</tool_call>"
-        " trailing text that should not stream"
+        " trailing text that should not stream\n"
     )
     tokens = [ord(char) for char in text]
 
@@ -7362,6 +7364,8 @@ def test_early_tool_cancel_survives_a_producer_gap_longer_than_the_queue_poll(
             "tools": [_tool_schema()],
             "tool_choice": "auto",
             "stream": True,
+            # Only this setting stops the model behind a native call.
+            "parallel_tool_calls": False,
             "max_tokens": 256,
         },
     ) as response:
@@ -12613,7 +12617,10 @@ def test_anthropic_messages_suppresses_unclosed_tool_markup(monkeypatch):
     assert "<tool_call>" not in text
     assert "pwd" not in text
     assert "Print working directory" not in text
-    assert text == ""
+    assert text == (
+        "[1 tool call in this reply was not run: a call was not closed. "
+        "Send it again.]"
+    )
 
 
 def test_anthropic_messages_streams_namespaced_tool_use(monkeypatch):
@@ -13279,6 +13286,8 @@ def test_chat_stream_completed_tool_call_suppresses_trailing_text(monkeypatch):
             "tools": [_tool_schema()],
             "tool_choice": "auto",
             "stream": True,
+            # In the thinking, a call with prose behind it is an example.
+            "enable_thinking": False,
             "max_tokens": 256,
         },
     )
@@ -13292,7 +13301,7 @@ def test_chat_stream_completed_tool_call_suppresses_trailing_text(monkeypatch):
         for payload in payloads
     )
     final = [payload for payload in payloads if payload["choices"][0]["finish_reason"]]
-    assert final[-1]["mtplx_stats"]["early_tool_cancel_used"] is True
+    assert final[-1]["mtplx_stats"]["early_tool_cancel_used"] is False
     assert final[-1]["mtplx_stats"]["tool_parse_status"] == "success"
     assert "data: [DONE]" in response.text
 
@@ -13903,7 +13912,10 @@ def test_chat_stream_unclosed_tool_call_falls_back_and_finishes(monkeypatch):
     streamed_content = "".join(
         payload["choices"][0]["delta"].get("content", "") for payload in payloads
     )
-    assert streamed_content == ""
+    assert streamed_content == (
+        "[1 tool call in this reply was not run: a call was not closed. "
+        "Send it again.]"
+    )
     assert not any(
         payload["choices"][0]["delta"].get("tool_calls") for payload in payloads
     )

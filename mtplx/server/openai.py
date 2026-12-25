@@ -258,10 +258,20 @@ from mtplx.server.omlx_bridge import (
     normalize_messages_for_template as omlx_normalize_messages_for_template,
     parse_tool_calls as omlx_parse_tool_calls,
 )
+from mtplx.server.omlx_bridge.native_turn import (
+    MARKUP_IN_VALUE,
+    NATIVE_OPENER_RE,
+    TAG_RE as NATIVE_TOOL_TAG_RE,
+    UNCLOSED,
+    UndeclaredParameter,
+    has_undeclared_parameter,
+    native_block_end,
+    read_native_turn,
+)
 from mtplx.server.omlx_bridge.tool_calling import (
     PYTHONIC_TOOL_CALL_END,
     PYTHONIC_TOOL_CALL_START,
-    block_ends_inside_a_value,
+    native_turn_text,
     decode_escaped_tool_text as _decode_escaped_tool_text,
     order_tool_arguments_for_client_display as _order_tool_arguments_for_client_display,
     tool_arguments_exact as _tool_arguments_exact,
@@ -8498,22 +8508,31 @@ def _unknown_tool_unexecuted_call_notice(
     )
 
 
-def _dropped_tool_calls_notice(count: int, reason: str | None = None) -> str:
-    """Visible truth for a turn that lost calls."""
-    if reason == "markup_in_value":
-        return (
-            "[A tool call in this reply was not run, because it contained "
-            "tool-call markup. Calls after it were not run. Send them again. "
-            "In a parameter value, write tool-call markup escaped or in parts.]"
-        )
-    if count == 1:
-        return (
-            "[1 tool call in this reply could not be read and was not run. "
-            "Send it again.]"
-        )
+_DROPPED_TOOL_CALL_REASONS = {
+    MARKUP_IN_VALUE: (
+        "a parameter value contained tool-call markup",
+        ", with that markup escaped or in parts",
+    ),
+    UNCLOSED: ("a call was not closed", ""),
+    "text_between_calls": ("there was text between the calls", ""),
+    "reply_cut_off": ("the reply was cut off after a call", ""),
+    "undeclared_parameter": ("a call has a parameter that the tool does not have", ""),
+    "left_in_reasoning": ("a call was inside the thinking", ""),
+}
+
+
+def _dropped_tool_calls_notice(
+    count: int, reason: str | None = None, *, at_least: bool = False
+) -> str:
+    """Visible truth for a turn that lost calls: how many, and why."""
+    why, how = _DROPPED_TOOL_CALL_REASONS.get(
+        str(reason), ("a call could not be read", "")
+    )
+    one = count == 1
     return (
-        f"[{count} tool calls in this reply could not be read and were not "
-        "run. Send them again.]"
+        f"[{'At least ' if at_least else ''}{count} tool call{'' if one else 's'} "
+        f"in this reply {'was' if one else 'were'} not run: {why}. "
+        f"Send {'it' if one and not at_least else 'them'} again{how}.]"
     )
 
 
@@ -8522,6 +8541,7 @@ def _record_dropped_tool_calls(
     *,
     dropped: int,
     reason: str | None,
+    at_least: bool,
     response_id: str,
 ) -> None:
     """Put lost tool calls in the stats and the log: a count and a fixed code,
@@ -8531,6 +8551,8 @@ def _record_dropped_tool_calls(
     code = reason or "unreadable_arguments"
     stats["tool_calls_dropped"] = int(dropped)
     stats["tool_calls_dropped_reason"] = code
+    if at_least:
+        stats["tool_calls_dropped_at_least"] = True
     LOGGER.warning(
         "tool calls dropped: request_id=%s count=%d reason=%s",
         response_id,
@@ -8985,15 +9007,104 @@ def _tool_fed_retry_is_parsed_call(
     if not _tool_fed_retry_parsed_call_guard_enabled():
         return False
     reasoning_text, content_text = _tool_extraction_text_parts(
-        state, text, thinking_enabled=thinking_enabled
+        state, text, thinking_enabled=thinking_enabled, tools=tool_specs
     )
-    extraction = omlx_extract_tool_calls_with_thinking(
-        reasoning_text, content_text, state.runtime.tokenizer, tool_specs
+    extraction = _extract_turn_tool_calls(
+        reasoning_text,
+        content_text,
+        state.runtime.tokenizer,
+        tool_specs,
+        thinking_enabled=thinking_enabled,
     )
     if not extraction.tool_calls:
         return False
     return _tool_fed_call_markup_is_complete(
         reasoning_text, content_text, call_count=len(extraction.tool_calls)
+    )
+
+
+def _native_call_converter(tools: list[dict[str, Any]] | None) -> Any:
+    """Names and arguments of a native call as the client gets them.
+
+    The stream and the final parser use this same function. A call that does
+    not agree with its schema is still sent, and the client rejects it."""
+    specs = list(tools or [])
+
+    def convert(name: str, raw: Any) -> tuple[str, dict[str, Any], str | None]:
+        canonical = _canonical_tool_name_for_model_output(name, specs)
+        if canonical is None:
+            canonical = name
+        arguments = (
+            raw
+            if isinstance(raw, dict)
+            else {
+                key: _decode_tool_parameter_value(
+                    value,
+                    schema=_tool_parameter_schema(
+                        specs, tool_name=canonical, parameter_name=key
+                    ),
+                )
+                for key, value in raw
+            }
+        )
+        arguments = _normalize_tool_arguments_for_schema(
+            tool_name=canonical, arguments=arguments, tools=specs
+        )
+        if not isinstance(raw, dict) and has_undeclared_parameter(
+            arguments, _tool_schema_for_name(specs, tool_name=canonical)
+        ):
+            raise UndeclaredParameter(canonical)
+        try:
+            _validate_tool_arguments_for_schema(
+                tool_name=canonical,
+                arguments=arguments,
+                tools=specs,
+                context="tool_call",
+            )
+        except HTTPException as exc:
+            return canonical, arguments, _tool_protocol_reason(exc)
+        return canonical, arguments, None
+
+    return convert
+
+
+def _model_ended_turn(generated: dict[str, Any]) -> bool:
+    """True when the model itself ended the turn, with its own end token.
+
+    A stop string of the client also shows ``finish_reason`` "stop"."""
+    stats = generated.get("stats") or {}
+    return (
+        str(generated.get("finish_reason") or "") == "stop"
+        and not stats.get("stop_sequence_hit")
+        and stats.get("finish_stop_origin")
+        not in {"repetition_stop", "grammar_terminal"}
+    )
+
+
+def _extract_turn_tool_calls(
+    reasoning_text: str,
+    content_text: str,
+    tokenizer: Any,
+    tool_specs: Any,
+    *,
+    thinking_enabled: bool,
+    model_ended: bool = True,
+    repair_unclosed: bool = True,
+) -> Any:
+    if not NATIVE_OPENER_RE.search(reasoning_text + content_text):
+        return omlx_extract_tool_calls_with_thinking(
+            reasoning_text, content_text, tokenizer, tool_specs
+        )
+    return omlx_extract_tool_calls_with_thinking(
+        reasoning_text,
+        content_text,
+        tokenizer,
+        tool_specs,
+        convert=_native_call_converter(tool_specs),
+        model_ended=model_ended,
+        repair_unclosed=repair_unclosed,
+        # _tool_extraction_text_parts split the thinking as the stream does.
+        thinking_is_text=thinking_enabled,
     )
 
 
@@ -11927,10 +12038,6 @@ class _ToolCallStreamParser:
     def feed(self, text: str) -> list[dict[str, Any]]:
         raise NotImplementedError
 
-    @property
-    def refused_block_end(self) -> int:
-        return -1
-
     def finish(self) -> list[dict[str, Any]]:
         raise NotImplementedError
 
@@ -11982,12 +12089,6 @@ class _SuffixedNativeToolCallStreamParser(_ToolCallStreamParser):
     @property
     def remaining_text(self) -> str:
         return self._remaining_text
-
-    @property
-    def refused_block_end(self) -> int:
-        """Offset in ``raw_text`` just past this refused block, -1 if open."""
-        span = self._complete_span(final=False)
-        return -1 if span is None else len(self._raw) - len(span[1])
 
     def _complete_span(self, *, final: bool) -> tuple[str, str] | None:
         stripped = self._raw.lstrip()
@@ -12170,15 +12271,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         tools: list[dict[str, Any]],
         call_index: int = 0,
         repair_unclosed_complete: bool = True,
-        send_schema_mismatch: bool = False,
     ) -> None:
         self._tools = tools
-        # A closed, readable call that does not agree with the schema: refuse
-        # it (the final parser then owns the turn), or send it as the model
-        # wrote it and let the client reject it. The translator asks for the
-        # second once it has sent a call, because no final parse follows.
-        self._send_schema_mismatch = bool(send_schema_mismatch)
-        self._refused_code: str | None = None
         self._known = {name for tool in tools if (name := _tool_spec_name(tool))}
         self._call_index = int(call_index)
         self._repair_unclosed_complete = bool(repair_unclosed_complete)
@@ -12254,22 +12348,6 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         return self._remaining_text
 
     @property
-    def refused_block_end(self) -> int:
-        """Offset in ``raw_text`` just past this refused block, or -1 while
-        its closing tag has not arrived. Values the parser already consumed
-        are not searched: they can hold the closing tag as text."""
-        close = _find_casefold(self._buf, self._TOOL_CALL_CLOSE)
-        if close < 0:
-            return -1
-        return len(self._raw) - len(self._buf) + close + len(self._TOOL_CALL_CLOSE)
-
-    @property
-    def refused_reason_code(self) -> str:
-        if self._refused_code:
-            return self._refused_code
-        return "unreadable_arguments" if self._name else "unrecognized_payload"
-
-    @property
     def in_known_tool_parameter(self) -> bool:
         if not (self._started and self._name and self._name in self._known):
             return False
@@ -12289,14 +12367,6 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         )
 
     def _finish_call(self, deltas: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        block = self._raw[: len(self._raw) - len(self._remaining_text)]
-        opener = _find_casefold(block, "<tool_call")
-        if block_ends_inside_a_value(block[opener + 1 :]):
-            # Also when the arguments agree with the schema: the value is cut,
-            # and the text behind this block is not the next call.
-            self._refused_code = "markup_in_value"
-            self._fallback_reason = "tool call markup inside a parameter value"
-            return []
         self._params = _normalize_tool_arguments_for_schema(
             tool_name=str(self._name or ""),
             arguments=self._params,
@@ -12310,10 +12380,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 context=f"tool_call[{self._call_index}]",
             )
         except HTTPException as exc:
-            # Only a closed call: a cut one that lacks arguments is a loss.
-            if not (self._send_schema_mismatch and self._stage == "closed"):
-                self._fallback_reason = _tool_protocol_reason(exc)
-                return []
+            self._fallback_reason = _tool_protocol_reason(exc)
+            return []
         if not self._name_delta_emitted:
             deltas.append(
                 _tool_delta(
@@ -12354,13 +12422,6 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 open_match = self._FUNCTION_OPEN_SEARCH_RE.search(self._buf)
                 function_start = open_match.start() if open_match else -1
                 if function_start < 0:
-                    return deltas
-                if 0 <= _find_casefold(self._buf, self._TOOL_CALL_CLOSE) < (
-                    function_start
-                ):
-                    # This block closed without a function element: that
-                    # element belongs to the next block. The translator parses
-                    # this one on its own.
                     return deltas
                 function_end = self._buf.find(">", function_start)
                 if function_end < 0:
@@ -12499,7 +12560,6 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                     tool_close + len(self._TOOL_CALL_CLOSE) :
                 ]
                 self._buf = ""
-                self._stage = "closed"
                 return self._finish_call(deltas)
 
             return deltas
@@ -12566,12 +12626,6 @@ class _BufferedFallbackToolCallParser(_ToolCallStreamParser):
     def raw_text(self) -> str:
         return self._raw
 
-    @property
-    def refused_block_end(self) -> int:
-        """Offset in ``raw_text`` just past this refused block, -1 if open."""
-        closed = _find_casefold(self._raw, "</tool_call>") >= 0
-        return len(self._raw) if closed else -1
-
     def feed(self, text: str) -> list[dict[str, Any]]:
         self._raw += text
         return []
@@ -12598,12 +12652,34 @@ class _BufferedFallbackToolCallParser(_ToolCallStreamParser):
         )
 
 
-_TOOL_CALL_BEGUN_RE = re.compile(
-    r"\s*(?:<tool_call>\s*(?:<function[=\s]|\{)|<tool_calls?:|"
-    + re.escape(PYTHONIC_TOOL_CALL_START)
-    + r")",
-    re.IGNORECASE,
-)
+class _HeldCallTracker:
+    """Where held tool-call text stands, for the runaway guard."""
+
+    _HEAD_RE = re.compile(r"<function=\s*([^<>\s]+)\s*>\s*(\{)?", re.IGNORECASE)
+
+    def __init__(self, tool_names: Sequence[str]) -> None:
+        self._names = tool_names
+        self._known = False
+        self._open = False
+        self._json = False
+        self._tail = ""
+
+    @property
+    def argument_in_progress(self) -> bool:
+        return self._known and (self._open or self._json)
+
+    def feed(self, text: str) -> None:
+        scan = self._tail + text
+        for head in self._HEAD_RE.finditer(scan):
+            self._known = (
+                _canonical_tool_name_among(head.group(1), self._names) is not None
+            )
+            self._json = head.group(2) is not None
+        lower = scan.lower()
+        opened, closed = lower.rfind("<parameter="), lower.rfind("</parameter>")
+        if opened != closed:
+            self._open = opened > closed
+        self._tail = scan[-160:]
 
 
 class _ToolAwareContentStreamTranslator:
@@ -12620,8 +12696,21 @@ class _ToolAwareContentStreamTranslator:
         tokenizer: Any | None = None,
         repair_unclosed_complete: bool = True,
         suppress_tool_call_preamble: bool = False,
+        single_call: bool = False,
     ) -> None:
         self._tools = tools
+        # The text from the first "<tool_call>" on, held until the turn ends:
+        # only the full turn shows whether a value was cut.
+        self._held: list[str] = []
+        self._held_chars = 0
+        self._sent_text = False
+        self._single_call = bool(single_call)
+        self._first_close_seen = False
+        self._scan_tail = ""
+        self._tracker = _HeldCallTracker(_tool_names(tools))
+        self.dropped_calls = 0
+        self.dropped_at_least = False
+        self.dropped_reason: str | None = None
         self._argument_chunk_chars = max(1, int(argument_chunk_chars))
         self._tokenizer = tokenizer
         self._repair_unclosed_complete = bool(repair_unclosed_complete)
@@ -12644,9 +12733,6 @@ class _ToolAwareContentStreamTranslator:
         self._emitted_tool_deltas = False
         self._suppressed_tool_markup = False
         self._deferred_content = ""
-        # Calls the model wrote after a sent call that no parser could read.
-        self.dropped_calls = 0
-        self.dropped_reason: str | None = None
 
     @property
     def has_tool_calls(self) -> bool:
@@ -12662,10 +12748,12 @@ class _ToolAwareContentStreamTranslator:
 
     @property
     def buffering_tool_call(self) -> bool:
-        return self._mode in {"tool", "skip"} or self._tool_parser is not None
+        return self._mode in {"tool", "held"} or self._tool_parser is not None
 
     @property
     def tool_argument_in_progress(self) -> bool:
+        if self._mode == "held":
+            return self._tracker.argument_in_progress
         parser = self._tool_parser
         return bool(getattr(parser, "in_known_tool_parameter", False))
 
@@ -12726,6 +12814,7 @@ class _ToolAwareContentStreamTranslator:
         visible_text = _strip_orphan_tool_control_markup(text)
         if visible_text != text:
             self._suppressed_tool_markup = True
+        self._sent_text = self._sent_text or bool(visible_text.strip())
         if self._suppress_tool_call_preamble:
             self._deferred_content += visible_text
             return []
@@ -12753,22 +12842,8 @@ class _ToolAwareContentStreamTranslator:
             return []
         if field != "content" or self._mode == "passthrough":
             return [{field: text}]
-        if self._mode == "skip":
-            # Inside a refused block: only its closing tag matters.
-            self._pending += text
-            close = _find_casefold(self._pending, self._CLOSE_MARKER)
-            opener = _find_casefold(self._pending, self._START_MARKER)
-            if opener >= 0 and (close < 0 or opener < close):
-                # The refused block is counted already.
-                self.dropped_calls -= 1
-                self._stop_at_nested_markup()
-                return []
-            if close < 0:
-                self._pending = self._pending[-(len(self._CLOSE_MARKER) - 1) :]
-                return []
-            text = self._pending[close + len(self._CLOSE_MARKER) :]
-            self._pending = ""
-            self._mode = "done"
+        if self._mode == "held":
+            return self._hold(text)
         if self._mode == "done":
             if self._suppress_remaining_tool_text:
                 return []
@@ -12809,6 +12884,12 @@ class _ToolAwareContentStreamTranslator:
                 else:
                     deltas.extend(self._content_delta(pre))
             self._pending = self._pending[idx:]
+            if self._START_MARKER.startswith(self._pending.lower()):
+                return deltas
+            if self._pending[: len("<tool_call>")].lower() == "<tool_call>":
+                held, self._pending = self._pending, ""
+                self._mode = "held"
+                return deltas + self._hold(held)
             self._mode = "tool"
             deltas.extend(self._tool_deltas_if_complete(final=False))
             return deltas
@@ -12843,6 +12924,122 @@ class _ToolAwareContentStreamTranslator:
         pre = self._pending[:-held]
         self._pending = self._pending[-held:]
         return self._content_delta(pre)
+
+    _JSON_OPENER_RE = re.compile(r"<tool_call>\s*\{", re.IGNORECASE)
+    _OTHER_ENVELOPE_RE = re.compile(
+        r"<tool_call>\s*(?:[A-Za-z_][\w.-]*\s*<arg_key>|<invoke\s)", re.IGNORECASE
+    )
+
+    def _hold(self, text: str) -> list[dict[str, Any]]:
+        """Keep a piece of the native turn; follow where it stands."""
+        self._held.append(text)
+        self._tracker.feed(text)
+        lower = (self._scan_tail + text).lower()
+        self._scan_tail = lower[-160:]
+        self._held_chars += len(text)
+        if self._held_chars < 512:
+            head = "".join(self._held)
+            if self._OTHER_ENVELOPE_RE.match(head):
+                self._held = []
+                self._pending = head
+                self._mode = "tool"
+                return self._tool_deltas_if_complete(final=False)
+        if self._single_call and (
+            self._first_close_seen or self._CLOSE_MARKER in lower
+        ):
+            self._first_close_seen = True
+            return self._first_call_if_complete()
+        return []
+
+    def _first_call_if_complete(self) -> list[dict[str, Any]]:
+        """parallel_tool_calls=false: stop after the first good call.
+
+        One more line is read. A closing tag in it shows that the call was
+        cut, and then the turn runs to its end. Known limit: a value that
+        holds the three closing tags, and then a new "<tool_call>" or prose,
+        cannot be told from a complete call here."""
+        text = "".join(self._held)
+        close = _find_casefold(text, self._CLOSE_MARKER) + len(self._CLOSE_MARKER)
+        line, newline, _rest = text[close:].lstrip().partition("\n")
+        opener = line.lower().startswith("<tool_call>")
+        if not opener and not newline and len(line) < 512:
+            return []
+        if not opener and NATIVE_TOOL_TAG_RE.search(line):
+            self._single_call = False
+            return []
+        first = native_turn_text(text[:close])
+        turn = first and read_native_turn(first, _native_call_converter(self._tools))
+        if not turn or not turn.calls or turn.lost or turn.mismatch:
+            self._single_call = False
+            return []
+        self._held = [text[:close]]
+        return self._finish_held(model_ended=True)
+
+    def _finish_held(
+        self, *, model_ended: bool, final_parse_follows: bool = True
+    ) -> list[dict[str, Any]]:
+        """The end of the turn: one strict reading decides every call."""
+        text = _strip_generated_chat_template_sentinels("".join(self._held))
+        self._held = []
+        native = native_turn_text(text)
+        if native is None:
+            # An other dialect, or prose about the tag.
+            self._pending = text
+            self._mode = "tool"
+            return [
+                *self._tool_deltas_if_complete(final=False),
+                *self._finish_other(),
+            ]
+        turn = read_native_turn(
+            native,
+            _native_call_converter(self._tools),
+            model_ended=model_ended,
+            repair_unclosed=self._repair_unclosed_complete and final_parse_follows,
+        )
+        self._mode = "done"
+        self._suppress_remaining_tool_text = True
+        self._suppressed_tool_markup = True
+        self.tool_parser_dialect = (
+            "buffered" if self._JSON_OPENER_RE.match(native[len(turn.before) :])
+            else "qwen_xml"
+        )
+        self.fallback_reason = turn.detail or turn.mismatch
+        self.dropped_calls = turn.lost
+        self.dropped_at_least = turn.at_least
+        self.dropped_reason = turn.reason
+        deltas: list[dict[str, Any]] = []
+        # Text behind the last call of a tool turn does not stream, as before.
+        after = "" if turn.calls else turn.after
+        for part in (turn.before.strip(), after.strip()):
+            if part:
+                deltas.extend(
+                    self._content_delta(
+                        f"\n\n{part}" if self._sent_text or deltas else part
+                    )
+                )
+        if not turn.calls or (turn.mismatch and final_parse_follows):
+            # The final parser reads the same turn. It sends a call that does
+            # not agree with its schema.
+            return deltas
+        self._deferred_content = ""
+        self.tool_calls = [
+            {
+                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": _json_object_string(arguments, context="tool_call"),
+                },
+            }
+            for name, arguments in turn.calls
+        ]
+        self._emitted_tool_deltas = True
+        deltas.extend(
+            _stream_tool_call_deltas(
+                self.tool_calls, argument_chunk_chars=self._argument_chunk_chars
+            )
+        )
+        return [d for d in deltas if d.get("tool_calls") or d.get("content")]
 
     def _find_tool_start(self, text: str) -> int:
         candidates: list[int] = []
@@ -12968,12 +13165,25 @@ class _ToolAwareContentStreamTranslator:
         self,
         *,
         defer_content_resolution: bool = False,
+        model_ended: bool = True,
+        final_parse_follows: bool = True,
+    ) -> list[dict[str, Any]]:
+        if self._mode == "held":
+            deltas = self._finish_held(
+                model_ended=model_ended, final_parse_follows=final_parse_follows
+            )
+            if not self.tool_calls and not defer_content_resolution:
+                deltas.extend(self._flush_deferred_content())
+            return deltas
+        return self._finish_other(defer_content_resolution=defer_content_resolution)
+
+    def _finish_other(
+        self,
+        *,
+        defer_content_resolution: bool = False,
     ) -> list[dict[str, Any]]:
         if self._mode == "tool":
             return self._tool_deltas_if_complete(final=True)
-        if self._mode == "skip":
-            self._pending = ""
-            return []
         if self._mode == "done":
             if self._suppress_tool_call_preamble and self.tool_calls:
                 self._deferred_content = ""
@@ -13037,112 +13247,7 @@ class _ToolAwareContentStreamTranslator:
             tools=self._tools,
             call_index=len(self.tool_calls or []),
             repair_unclosed_complete=self._repair_unclosed_complete,
-            send_schema_mismatch=bool(self.tool_calls),
         )
-
-    def _open_next_block(self, remaining: str) -> str | None:
-        """Leave the current block; return the text of the next one, if
-        ``remaining`` begins with it, for the parser this makes."""
-        self._tool_parser = None
-        idx = self._find_tool_start(remaining) if remaining else -1
-        if idx >= 0 and not remaining[:idx].strip():
-            self._tool_parser = self._make_tool_parser(remaining[idx:])
-            self.tool_parser_dialect = self._tool_parser.dialect
-            self._mode = "tool"
-            return remaining[idx:]
-        self._trailing += remaining
-        self._mode = "done"
-        return None
-
-    def _pass_refused_block(
-        self,
-        parser: _ToolCallStreamParser,
-        *,
-        final: bool,
-    ) -> tuple[list[dict[str, Any]], str | None]:
-        """Go past a block that was refused after an earlier call was sent.
-
-        The sent calls own the turn, so no final parse repairs a loss here:
-        the good calls behind this block must still go out, and a call that
-        is really lost is counted. Returns the deltas of the calls this block
-        gave after all and the text of the next block (see _open_next_block).
-        """
-        self._suppressed_tool_markup = True
-        self._tool_parser = None
-        raw = parser.raw_text
-        end = parser.refused_block_end
-        deltas: list[dict[str, Any]] = []
-        if isinstance(parser, _QwenXMLToolCallStreamParser):
-            block = raw if end < 0 else raw[:end]
-            if parser.refused_reason_code == "markup_in_value":
-                return self._stop_at_nested_markup()
-        else:
-            close = _find_casefold(raw, self._CLOSE_MARKER)
-            block = raw if close < 0 else raw[:close]
-        if block.lower().count(self._START_MARKER) > 1:
-            return self._stop_at_nested_markup()
-        if isinstance(parser, _QwenXMLToolCallStreamParser):
-            dropped, code = 1, parser.refused_reason_code
-        elif end < 0:
-            dropped, code = 1, "unclosed"
-        else:
-            # JSON and the other dialects parse a block whole, and refuse it
-            # whole for one schema mismatch. The final parser reads the same
-            # text call by call.
-            deltas, dropped, code = self._reread_refused_block(raw[:end])
-        if end < 0 and final:
-            code = "unclosed"
-            if _TOOL_CALL_BEGUN_RE.match(raw) is None:
-                # A lone opener, or prose after it: no call was begun.
-                dropped = 0
-        if dropped:
-            self.dropped_calls += dropped
-            self.dropped_reason = self.dropped_reason or code
-        if end < 0:
-            self._mode = "skip"
-            self._pending = raw[-(len(self._CLOSE_MARKER) - 1) :]
-            return deltas, None
-        return deltas, self._open_next_block(raw[end:])
-
-    def _stop_at_nested_markup(self) -> tuple[list[dict[str, Any]], None]:
-        """End the calls of this turn: a value held tool-call markup.
-
-        Where the outer block ends is not known, so the next opener can be
-        part of the value. A lost call is reported; a false one could run a
-        command that the model only wrote about.
-        """
-        self.dropped_calls += 1
-        self.dropped_reason = "markup_in_value"
-        self._pending = ""
-        self._trailing = ""
-        self._mode = "done"
-        self._suppress_remaining_tool_text = True
-        return [], None
-
-    def _reread_refused_block(
-        self, block: str
-    ) -> tuple[list[dict[str, Any]], int, str]:
-        """(deltas, dropped calls, reason code) of the final parser's reading."""
-        extraction = omlx_parse_tool_calls(block, self._tokenizer, self._tools)
-        calls: list[dict[str, Any]] = []
-        dropped = int(extraction.dropped_calls)
-        for call in extraction.tool_calls or []:
-            # The bare "name(...)" reading invents a "_raw" argument.
-            if str(call["function"]["arguments"]).startswith('{"_raw":'):
-                dropped += 1
-            else:
-                calls.append(call)
-        if not calls:
-            dropped = max(1, dropped)
-        deltas = list(
-            _stream_tool_call_deltas(
-                calls,
-                argument_chunk_chars=self._argument_chunk_chars,
-                first_index=len(self.tool_calls or []),
-            )
-        )
-        self.tool_calls = (self.tool_calls or []) + calls
-        return deltas, dropped, extraction.dropped_reason or "unrecognized_payload"
 
     def _tool_deltas_if_complete(self, *, final: bool) -> list[dict[str, Any]]:
         if self._tool_parser is None:
@@ -13165,26 +13270,34 @@ class _ToolAwareContentStreamTranslator:
             chunk = ""
             if self._tool_parser.fallback_reason:
                 self.fallback_reason = self._tool_parser.fallback_reason
-                if self.tool_calls:
-                    passed, next_block = self._pass_refused_block(
-                        self._tool_parser, final=final
-                    )
-                    deltas.extend(passed)
-                    if next_block is None:
-                        return deltas
-                    chunk = next_block
-                    continue
-                return deltas + self._fallback_raw_tool_text_as_content(
+                return self._fallback_raw_tool_text_as_content(
                     self._tool_parser.raw_text,
                     emitted_tool_deltas=bool(deltas) or self._emitted_tool_deltas,
                 )
             if self._tool_parser.tool_calls:
-                next_block = self._take_parsed_calls(self._tool_parser)
-                if next_block is None:
+                self.tool_calls = (self.tool_calls or []) + self._tool_parser.tool_calls
+                if self._suppress_tool_call_preamble:
+                    self._deferred_content = ""
+                remaining = getattr(self._tool_parser, "remaining_text", "")
+                self._tool_parser = None
+                if not remaining:
+                    self._mode = "done"
                     return deltas
-                chunk = next_block
-                continue
-            if not final and self._closed_without_function(self._tool_parser.raw_text):
+                idx = self._find_tool_start(remaining)
+                if idx >= 0 and not remaining[:idx].strip():
+                    self._tool_parser = self._make_tool_parser(remaining[idx:])
+                    self.tool_parser_dialect = self._tool_parser.dialect
+                    chunk = remaining[idx:]
+                    self._mode = "tool"
+                    continue
+                self._trailing += remaining
+                self._mode = "done"
+                return deltas
+            if (
+                not final
+                and _find_casefold(self._tool_parser.raw_text, self._CLOSE_MARKER) >= 0
+                and _find_casefold(self._tool_parser.raw_text, "<function=") < 0
+            ):
                 buffered_deltas = self._complete_buffered_tool_call(
                     self._tool_parser.raw_text,
                     emitted_tool_deltas=bool(deltas) or self._emitted_tool_deltas,
@@ -13201,14 +13314,30 @@ class _ToolAwareContentStreamTranslator:
                     self._emitted_tool_deltas = True
                 deltas.extend(final_deltas)
             if self._tool_parser.tool_calls:
-                next_block = self._take_parsed_calls(self._tool_parser)
-                if next_block is None:
+                self.tool_calls = (self.tool_calls or []) + self._tool_parser.tool_calls
+                if self._suppress_tool_call_preamble:
+                    self._deferred_content = ""
+                remaining = getattr(self._tool_parser, "remaining_text", "")
+                self._tool_parser = None
+                if not remaining:
+                    self._mode = "done"
                     return deltas
-                chunk = next_block
-                continue
+                idx = self._find_tool_start(remaining)
+                if idx >= 0 and not remaining[:idx].strip():
+                    self._tool_parser = self._make_tool_parser(remaining[idx:])
+                    self.tool_parser_dialect = self._tool_parser.dialect
+                    chunk = remaining[idx:]
+                    self._mode = "tool"
+                    continue
+                self._trailing += remaining
+                self._mode = "done"
+                return deltas
             if self._tool_parser.fallback_reason:
-                # The top of the loop owns a refusal.
-                continue
+                self.fallback_reason = self._tool_parser.fallback_reason
+                return deltas + self._fallback_raw_tool_text_as_content(
+                    self._tool_parser.raw_text,
+                    emitted_tool_deltas=bool(deltas) or self._emitted_tool_deltas,
+                )
             buffered = _BufferedFallbackToolCallParser(
                 tools=self._tools,
                 argument_chunk_chars=self._argument_chunk_chars,
@@ -13230,31 +13359,14 @@ class _ToolAwareContentStreamTranslator:
                 return deltas + buffered_deltas
             if buffered.fallback_reason:
                 self.fallback_reason = buffered.fallback_reason
-            if self.tool_calls:
-                passed, next_block = self._pass_refused_block(buffered, final=True)
-                deltas.extend(passed)
-                if next_block is None:
-                    return deltas
-                chunk = next_block
-                continue
+                return deltas + self._fallback_raw_tool_text_as_content(
+                    buffered.raw_text,
+                    emitted_tool_deltas=bool(deltas) or self._emitted_tool_deltas,
+                )
             return deltas + self._fallback_raw_tool_text_as_content(
                 buffered.raw_text,
                 emitted_tool_deltas=bool(deltas) or self._emitted_tool_deltas,
             )
-
-    def _take_parsed_calls(self, parser: _ToolCallStreamParser) -> str | None:
-        """Adopt a finished block's calls; return the text of the next block."""
-        self.tool_calls = (self.tool_calls or []) + (parser.tool_calls or [])
-        if self._suppress_tool_call_preamble:
-            self._deferred_content = ""
-        return self._open_next_block(getattr(parser, "remaining_text", ""))
-
-    def _closed_without_function(self, raw_text: str) -> bool:
-        close = _find_casefold(raw_text, self._CLOSE_MARKER)
-        if close < 0:
-            return False
-        function = _find_casefold(raw_text, "<function=")
-        return function < 0 or close < function
 
     def _complete_buffered_tool_call(
         self,
@@ -13273,10 +13385,7 @@ class _ToolAwareContentStreamTranslator:
         # next one ("</tool_call><" when a model streams its calls token by
         # token): parse up to the last close and keep the rest, so the next
         # block is not lost (it streamed as plain content before).
-        function_at = _find_casefold(raw_text, "<function=")
-        close_at = raw_text.lower().rfind(
-            self._CLOSE_MARKER, 0, function_at if function_at >= 0 else len(raw_text)
-        )
+        close_at = raw_text.lower().rfind(self._CLOSE_MARKER.lower())
         tail = ""
         if close_at >= 0:
             end = close_at + len(self._CLOSE_MARKER)
@@ -13297,30 +13406,23 @@ class _ToolAwareContentStreamTranslator:
             if self._suppress_tool_call_preamble:
                 self._deferred_content = ""
             self._mode = "done"
-            return buffered_deltas + self._resume_with_tail(tail)
+            if tail:
+                self._trailing += tail
+                idx = self._find_tool_start(self._trailing)
+                if idx >= 0 and not self._trailing[:idx].strip():
+                    self._pending = self._trailing[idx:]
+                    self._trailing = ""
+                    self._mode = "tool"
+                    return buffered_deltas + self._tool_deltas_if_complete(final=False)
+            return buffered_deltas
         if buffered.fallback_reason:
             self.fallback_reason = buffered.fallback_reason
         else:
             self.fallback_reason = "unrecognized <tool_call> payload"
-        if self.tool_calls:
-            passed, _next = self._pass_refused_block(buffered, final=False)
-            return passed + self._resume_with_tail(tail)
         return self._fallback_raw_tool_text_as_content(
             raw_text,
             emitted_tool_deltas=emitted_tool_deltas,
         )
-
-    def _resume_with_tail(self, tail: str) -> list[dict[str, Any]]:
-        if not tail:
-            return []
-        self._trailing += tail
-        idx = self._find_tool_start(self._trailing)
-        if idx < 0 or self._trailing[:idx].strip():
-            return []
-        self._pending = self._trailing[idx:]
-        self._trailing = ""
-        self._mode = "tool"
-        return self._tool_deltas_if_complete(final=False)
 
 
 def _template_tool_call(tool_call: dict[str, Any]) -> dict[str, Any]:
@@ -28665,6 +28767,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     # count and a fixed reason code, never the model's text.
     "tool_calls_dropped",
     "tool_calls_dropped_reason",
+    "tool_calls_dropped_at_least",
     "raw_tool_markup_suppressed",
     # Stamped only when a suppressed (unexecuted) tool call got its visible
     # truth notice (#349), so quiet envelopes stay byte-stable.
@@ -28886,6 +28989,7 @@ def _merge_final_bridge_stats_into_latest_metrics(
         "tool_calls_truncated_parallel_disabled",
         "tool_calls_dropped",
         "tool_calls_dropped_reason",
+        "tool_calls_dropped_at_least",
         "tool_parse_success",
         "tool_parse_fallback",
         "tool_parse_fallback_reason",
@@ -36578,6 +36682,7 @@ def _tool_extraction_text_parts(
     text: str,
     *,
     thinking_enabled: bool,
+    tools: Any = None,
 ) -> tuple[str, str]:
     if _reasoning_parser_for_state(state) == "gemma4":
         return _split_backend_reasoning_for_state(
@@ -36585,6 +36690,21 @@ def _tool_extraction_text_parts(
             text,
             thinking_enabled=thinking_enabled,
         )
+    if tools and NATIVE_OPENER_RE.search(text):
+        # The splitter of the stream decides which native block in the
+        # thinking is a call, so both ways to answer send the same calls.
+        splitter = _stream_splitter_for_state(
+            state,
+            thinking_enabled=thinking_enabled,
+            recover_unclosed_reasoning_as_content=False,
+            tool_names=_tool_names(tools),
+        )
+        chunks = [*splitter.feed(text), *splitter.finish()]
+        reasoning = "".join(t for name, t in chunks if name != "content")
+        content = "".join(t for name, t in chunks if name == "content")
+        if preamble := splitter.tool_preamble_recovered_content:
+            content = f"{preamble}\n\n{content}"
+        return reasoning, content
     return omlx_extract_thinking(text)
 
 
@@ -36837,6 +36957,18 @@ class _ThinkingContentStreamSplitter:
         # keep-prose behavior on the non-stream path.
         self._disabled_reasoning_interior = ""
         self._reentry_count = 0
+        # From the first native tool call in the content on, the text goes out
+        # as it is: only the full turn shows where the calls end.
+        self._native_open = False
+        self._trim_native = False
+        # A native block in the thinking waits here until the text behind it
+        # shows whether it is a call. ``_hold_from`` is the scan position.
+        self._held_parts: list[str] | None = None
+        self._held_tail = ""
+        self._hold_from = 0
+        # After a block that no reading can close, the rest of this thinking
+        # can be the inside of a value.
+        self._thinking_calls_are_text = False
         # How many characters of reasoning this splitter has released that the
         # rule before 21 Nov would still hold (it kept the last `keep`
         # characters whatever they were, so its held text began that much
@@ -36882,11 +37014,128 @@ class _ThinkingContentStreamSplitter:
     def feed(self, text: str) -> list[tuple[str, str]]:
         if not text:
             return []
+        if self._native_open:
+            return [("content", text)]
+        if self._held_parts is not None:
+            self._held_parts.append(text)
+            self._held_tracker.feed(text)
+            scan = self._held_tail + text.lower()
+            if self._TOOL_CALL_CLOSE_MARKER not in scan:
+                self._held_tail = scan[-len(self._TOOL_CALL_CLOSE_MARKER) + 1 :]
+                return []
+            text = ""
+            self._release_held_parts()
         if not self._thinking_enabled:
             self._pending += text
             return self._trim_visible_edges(self._drain_disabled(final=False))
         self._pending += text
         return self._trim_visible_edges(self._drain(final=False))
+
+    @property
+    def holding_tool_call(self) -> bool:
+        return self._held_parts is not None
+
+    @property
+    def tool_argument_in_progress(self) -> bool:
+        return self._held_parts is not None and (
+            self._held_tracker.argument_in_progress
+        )
+
+    def _release_held_parts(self) -> None:
+        if self._held_parts is not None:
+            self._pending = "".join(self._held_parts)
+            self._held_parts = None
+
+    _PARTIAL_NATIVE_OPENER_RE = re.compile(r"<tool_call(?:>\s*(?:<([a-z]*))?)?\Z")
+
+    def _take_native_turn(
+        self, chunks: list[tuple[str, str]], *, final: bool
+    ) -> bool:
+        """Content channel: pass everything from the first native opener on.
+
+        Returns True when the drain must stop, because the text went out or
+        because an opener at the end is not complete."""
+        if self._no_tools_declared or self._tool_markup_is_content:
+            return False
+        lower = self._pending.lower()
+        begin = lower.find(self._TOOL_CALL_MARKER)
+        if begin < 0:
+            return False
+        opener = NATIVE_OPENER_RE.search(self._pending)
+        partial = None
+        if opener is not None:
+            begin = opener.start()
+        elif not final:
+            begin = lower.rfind(self._TOOL_CALL_MARKER)
+            partial = self._PARTIAL_NATIVE_OPENER_RE.match(lower, begin)
+            if partial is None or not "function".startswith(partial.group(1) or ""):
+                return False
+        else:
+            return False
+        before = self._pending[:begin]
+        if QWEN_STYLE_REASONING_OPEN_RE.search(
+            before
+        ) or QWEN_STYLE_REASONING_CLOSE_RE.search(before):
+            return False
+        if before:
+            self._append_chunk(chunks, "content", before)
+        self._pending = self._pending[begin:]
+        if opener is not None:
+            self._open_native_turn(chunks, self._pending)
+        return True
+
+    def _open_native_turn(self, chunks: list[tuple[str, str]], text: str) -> None:
+        self._native_open = True
+        self._content_emitted = True
+        self._pending = ""
+        chunks.append(("content", text))
+
+    _THINK_CLOSE_AHEAD_RE = re.compile(r"\s*</think\s*>\s*", re.IGNORECASE)
+
+    def _thinking_block_verdict(self, *, final: bool) -> tuple[str, int]:
+        """Judge the native block at the head of ``_pending`` by the text
+        behind it: ("call" | "text" | "hold", the end of the judged text).
+
+        A model that explains the format writes on after its example. Behind
+        a real call come only more calls, "</think>" or the end."""
+        text = self._pending
+        end = self._hold_from
+        while True:
+            opener = NATIVE_OPENER_RE.search(text, end)
+            block_end, settled = native_block_end(text, opener.start())
+            clean = block_end is not None
+            if block_end is None:
+                close = _find_casefold(text, self._TOOL_CALL_CLOSE_MARKER, end)
+                think = _find_casefold(text, THINK_CLOSE, end)
+                if final and (close < 0 or 0 <= think < close):
+                    # The strict reader reports a call that was cut off. An
+                    # answer behind the thinking is no part of it.
+                    if think < 0 or not text[think + len(THINK_CLOSE) :].strip():
+                        return "call", len(text)
+                    self._thinking_calls_are_text = True
+                    return "text", think
+                if close < 0 or not (settled or final):
+                    return "hold", len(text)
+                block_end = close + len(self._TOOL_CALL_CLOSE_MARKER)
+            end = block_end
+            rest = text[end : end + 256].lstrip().lower()
+            if rest.startswith(THINK_CLOSE):
+                return "call", end
+            if NATIVE_OPENER_RE.match(rest):
+                self._hold_from = end
+                continue
+            partial = self._PARTIAL_NATIVE_OPENER_RE.match(rest)
+            if (
+                not rest
+                or THINK_CLOSE.startswith(rest)
+                or self._TOOL_CALL_MARKER.startswith(rest)
+                or (partial and "function".startswith(partial.group(1) or ""))
+            ):
+                # Only more text, or the end of the turn, decides this.
+                return ("call" if final else "wait"), end
+            # Behind an unclean block, the rest can be the inside of a value.
+            self._thinking_calls_are_text = not clean
+            return "text", end
 
     # A call opens at "<tool_call" and closes at "</tool_call" (whatever
     # follows the name: ">", "s>", ":name>").
@@ -36951,6 +37200,13 @@ class _ThinkingContentStreamSplitter:
             if channel != "content" or not text:
                 out.append((channel, text))
                 continue
+            if self._trim_native or (
+                self._native_open and NATIVE_OPENER_RE.match(text)
+            ):
+                self._trim_native = True
+                self._stream_trailing_ws_hold = ""
+                out.append((channel, text))
+                continue
             hold_trailing = True
             if not self._tool_markup_is_content:
                 started_inside = self._trim_inside_tool_call
@@ -37000,6 +37256,7 @@ class _ThinkingContentStreamSplitter:
         *,
         recover_unclosed_reasoning_as_content: bool | None = None,
     ) -> list[tuple[str, str]]:
+        self._release_held_parts()
         chunks = (
             self._drain(final=True)
             if self._thinking_enabled
@@ -37048,7 +37305,7 @@ class _ThinkingContentStreamSplitter:
             # the finish frame only once the turn's tool calls actually
             # parsed (F3-precedent recovery shape, 835a9fd0).
             recovered = "".join(self._reasoning_accumulated).strip()
-            if recovered:
+            if recovered and not NATIVE_TOOL_TAG_RE.search(recovered):
                 self.tool_preamble_recovered_content = recovered
         self._inside_thinking = False
         return self._trim_visible_edges(chunks, final=True)
@@ -37276,7 +37533,7 @@ class _ThinkingContentStreamSplitter:
         if self._no_tools_declared:
             # No tools declared: nothing the model writes can be a call.
             return "text"
-        if self._think_fence_open:
+        if self._think_fence_open or self._thinking_calls_are_text:
             return "text"
         pending = self._pending
         lower = pending.lower()
@@ -37332,21 +37589,26 @@ class _ThinkingContentStreamSplitter:
         The model does end a sentence and open a call on the same line. Kept
         as prose, that opener left its "<function=NAME>" line to end the
         thinking, and the call reached the parser without its envelope. So
-        "<tool_call>", a newline and "<function=NAME>" with a declared name is
+        "<tool_call>" and "<function=NAME>" with a declared name is
         a call; anything else here is text about the markup.
         """
-        opener = "<tool_call>\n"
-        shape = opener + "<function="
-        if self._tool_names is None or self._in_inline_code():
+        if self._tool_names is None:
             return "text"
-        if not lower.startswith(shape):
-            return undecided if shape.startswith(lower) else "text"
-        return self._function_opener_verdict(pending[len(opener) :], undecided)
+        match = re.match(r"<tool_call>\s{0,64}", pending, re.IGNORECASE)
+        if match is None:
+            return undecided if "<tool_call>".startswith(lower) else "text"
+        body = pending[match.end() :]
+        shape = "<function="
+        if not body.lower().startswith(shape):
+            return undecided if shape.startswith(body.lower()) else "text"
+        if self._in_inline_code():
+            return "text"
+        return self._function_opener_verdict(body, undecided)
 
     def _in_inline_code(self) -> bool:
-        """True when the reasoning line so far leaves a code span or a quote
-        open. A span opened by a run of backticks ends at a run of the same
-        length."""
+        """True when the reasoning line so far leaves a code span open, or ends
+        with a quote character. A span opened by a run of backticks ends at a
+        run of the same length."""
         pieces: list[str] = []
         for piece in reversed(self._reasoning_accumulated):
             _before, newline, line = piece.rpartition("\n")
@@ -37360,7 +37622,7 @@ class _ThinkingContentStreamSplitter:
                 open_run = len(run)
             elif len(run) == open_run:
                 open_run = 0
-        return bool(open_run) or line.count('"') % 2 == 1 or line.endswith("(")
+        return bool(open_run) or line.endswith(('"', "'", "\u201c", "\u2018"))
 
     @classmethod
     def _tool_control_marker_index(cls, text: str) -> int:
@@ -37513,6 +37775,8 @@ class _ThinkingContentStreamSplitter:
                 self._disabled_inside_reasoning = False
                 self._disabled_visible_started = True
                 continue
+            if self._take_native_turn(chunks, final=final):
+                break
             block_cleaned = QWEN_STYLE_REASONING_BLOCK_RE.sub("", self._pending)
             if block_cleaned != self._pending:
                 self._pending = block_cleaned
@@ -37676,17 +37940,51 @@ class _ThinkingContentStreamSplitter:
                         break
                     if verdict == "text":
                         # Quoted or discussed markup: it stays reasoning.
-                        # Consume the opener so the scan moves past it.
-                        opener = next(
-                            marker
-                            for marker in self._THINKING_EXIT_OPENERS
-                            if pending_lower.startswith(marker)
+                        # Consume the opener so the scan moves past it. The
+                        # function tag behind it is part of the same quote.
+                        native = NATIVE_OPENER_RE.match(self._pending)
+                        opener = (
+                            native.group()
+                            if native
+                            else next(
+                                marker
+                                for marker in self._THINKING_EXIT_OPENERS
+                                if pending_lower.startswith(marker)
+                            )
                         )
                         self._emit_thinking_text(
                             chunks, self._pending[: len(opener)]
                         )
                         self._pending = self._pending[len(opener) :]
                         continue
+                    if NATIVE_OPENER_RE.match(self._pending):
+                        block_verdict, end = self._thinking_block_verdict(final=final)
+                        if block_verdict == "hold":
+                            self._held_parts = [self._pending]
+                            self._held_tracker = _HeldCallTracker(
+                                self._tool_names or ()
+                            )
+                            self._held_tracker.feed(self._pending)
+                            self._held_tail = pending_lower[
+                                -len(self._TOOL_CALL_CLOSE_MARKER) + 1 :
+                            ]
+                        if block_verdict in {"hold", "wait"}:
+                            break
+                        self._hold_from = 0
+                        if block_verdict == "text":
+                            self._emit_thinking_text(chunks, self._pending[:end])
+                            self._pending = self._pending[end:]
+                            continue
+                        self._inside_thinking = False
+                        rest = self._pending[end:]
+                        closed = self._THINK_CLOSE_AHEAD_RE.match(rest)
+                        if closed is None:
+                            self._tool_call_interrupted_thinking = True
+                        else:
+                            self._saw_explicit_reasoning_marker = True
+                            rest = "\n" + rest[closed.end() :]
+                        self._open_native_turn(chunks, self._pending[:end] + rest)
+                        break
                     self._inside_thinking = False
                     self._inside_tool_call = True
                     self._tool_call_tail = ""
@@ -37739,6 +38037,8 @@ class _ThinkingContentStreamSplitter:
                 self._saw_explicit_reasoning_marker = True
                 continue
 
+            if self._take_native_turn(chunks, final=final):
+                break
             open_match = QWEN_STYLE_REASONING_OPEN_RE.search(self._pending)
             close_match = QWEN_STYLE_REASONING_CLOSE_RE.search(self._pending)
             pending_tool_index = self._tool_control_marker_index(self._pending)
@@ -42830,6 +43130,7 @@ def create_app(state: ServerState) -> FastAPI:
                 thinking_enabled=thinking_enabled,
                 recover_unclosed_reasoning_as_content=False,
                 start_inside_thinking=not aime_visible_working,
+                tool_names=_tool_names(tool_specs) if tools_active else None,
             )
 
         def attach_response_observability(generated: dict[str, Any]) -> dict[str, Any]:
@@ -43429,22 +43730,8 @@ def create_app(state: ServerState) -> FastAPI:
                 pacer_min_tokens = _stream_pacer_min_tokens()
                 pacer_gap_ema_s = 0.0
                 pacer_last_batch_s = 0.0
-                content_tool_translator = (
-                    _ToolAwareContentStreamTranslator(
-                        tools=tool_specs,
-                        argument_chunk_chars=stream_interval,
-                        tokenizer=state.runtime.tokenizer,
-                        repair_unclosed_complete=(
-                            str(raw_request.url.path or "") != "/v1/messages"
-                        ),
-                        suppress_tool_call_preamble=suppress_stream_tool_preamble,
-                    )
-                    # Forced final-answer turns stream sanitized visible text
-                    # through the buffered marker path; the tool-call
-                    # translator must not interleave with that buffer even
-                    # when read-only tools remain active for the template.
-                    if tools_active and not read_only_force_answer_contract_active
-                    else None
+                repair_unclosed_calls = (
+                    str(raw_request.url.path or "") != "/v1/messages"
                 )
                 stream_client_hint = str(
                     request_observability.get("request_client_evidence") or ""
@@ -43455,6 +43742,22 @@ def create_app(state: ServerState) -> FastAPI:
                     explicit_single_tool=_request_explicit_single_tool_then_answer(
                         messages_for_generation
                     ),
+                )
+                content_tool_translator = (
+                    _ToolAwareContentStreamTranslator(
+                        tools=tool_specs,
+                        argument_chunk_chars=stream_interval,
+                        tokenizer=state.runtime.tokenizer,
+                        repair_unclosed_complete=repair_unclosed_calls,
+                        suppress_tool_call_preamble=suppress_stream_tool_preamble,
+                        single_call=single_tool_call_stream,
+                    )
+                    # Forced final-answer turns stream sanitized visible text
+                    # through the buffered marker path; the tool-call
+                    # translator must not interleave with that buffer even
+                    # when read-only tools remain active for the template.
+                    if tools_active and not read_only_force_answer_contract_active
+                    else None
                 )
                 orphan_stream_guard_enabled = bool(
                     tools_active and tool_result_history_present
@@ -43844,12 +44147,14 @@ def create_app(state: ServerState) -> FastAPI:
                         state,
                         first_text,
                         thinking_enabled=thinking_enabled,
+                        tools=tool_specs,
                     )
-                    extraction = omlx_extract_tool_calls_with_thinking(
+                    extraction = _extract_turn_tool_calls(
                         raw_reasoning_text,
                         raw_content_text,
                         state.runtime.tokenizer,
                         tool_specs,
+                        thinking_enabled=thinking_enabled,
                     )
                     if extraction.tool_calls:
                         return generated
@@ -43946,12 +44251,14 @@ def create_app(state: ServerState) -> FastAPI:
                         state,
                         retry_text,
                         thinking_enabled=thinking_enabled,
+                        tools=tool_specs,
                     )
-                    retry_extraction = omlx_extract_tool_calls_with_thinking(
+                    retry_extraction = _extract_turn_tool_calls(
                         retry_reasoning,
                         retry_content,
                         state.runtime.tokenizer,
                         tool_specs,
+                        thinking_enabled=thinking_enabled,
                     )
                     retry_visible_text = _clean_generated_assistant_text(
                         retry_content or retry_text
@@ -43995,6 +44302,7 @@ def create_app(state: ServerState) -> FastAPI:
                         state,
                         raw_text,
                         thinking_enabled=thinking_enabled,
+                        tools=tool_specs,
                     )
                     visible_candidate = (
                         "\n\n".join(
@@ -45123,6 +45431,8 @@ def create_app(state: ServerState) -> FastAPI:
                 def finish_translated_stream_chunks(
                     *,
                     defer_content_resolution: bool = False,
+                    model_ended: bool = False,
+                    final_parse_follows: bool = True,
                 ) -> list[str]:
                     nonlocal streamed_assistant_tool_calls
                     nonlocal streamed_tool_deltas_emitted
@@ -45132,6 +45442,8 @@ def create_app(state: ServerState) -> FastAPI:
                     if content_tool_translator is not None:
                         for delta in content_tool_translator.finish(
                             defer_content_resolution=defer_content_resolution,
+                            model_ended=model_ended,
+                            final_parse_follows=final_parse_follows,
                         ):
                             if not delta:
                                 continue
@@ -45147,15 +45459,23 @@ def create_app(state: ServerState) -> FastAPI:
                     return chunks
 
                 def note_dropped_tool_calls(
-                    stats: dict[str, Any], *, dropped: int, reason: str | None
+                    stats: dict[str, Any], extraction: Any | None
                 ) -> None:
                     """Stats and log line for lost tool calls."""
-                    if dropped <= 0:
+                    source = extraction or content_tool_translator
+                    dropped = int(getattr(source, "dropped_calls", 0) or 0)
+                    if dropped <= 0 or (
+                        single_tool_call_stream and stats.get("tool_calls_emitted")
+                    ):
+                        # One call per turn: the others are cut, not lost.
+                        if stats.get("tool_parse_status") == "partial":
+                            stats["tool_parse_status"] = "parsed"
                         return
                     _record_dropped_tool_calls(
                         stats,
                         dropped=dropped,
-                        reason=reason,
+                        reason=getattr(source, "dropped_reason", None),
+                        at_least=bool(getattr(source, "dropped_at_least", False)),
                         response_id=response_id,
                     )
                     if stats.get("tool_calls_emitted"):
@@ -45172,10 +45492,11 @@ def create_app(state: ServerState) -> FastAPI:
                         if suppress_stream_tool_preamble:
                             # These clients get no content in a tool turn.
                             return []
-                    elif reason != "markup_in_value":
-                        # Every call failed: the malformed fallback owns it.
-                        return []
-                    notice = _dropped_tool_calls_notice(dropped, reason)
+                    notice = _dropped_tool_calls_notice(
+                        dropped,
+                        reason,
+                        at_least=bool(stats.get("tool_calls_dropped_at_least")),
+                    )
                     sent = "".join(history_content_chunks)
                     if sent.strip():
                         newlines = len(sent) - len(sent.rstrip("\n"))
@@ -45185,28 +45506,30 @@ def create_app(state: ServerState) -> FastAPI:
                     remember_stream_delta(delta)
                     return [delta_payload_chunk(delta)]
 
-                def lost_tool_calls(extraction: Any | None) -> tuple[int, str | None]:
-                    """(count, reason code) from the parser whose calls went out."""
-                    source = (
-                        content_tool_translator
-                        if streamed_assistant_tool_calls
-                        else extraction
-                    )
-                    if source is None or (
-                        single_tool_call_stream and tool_calls_were_sent(extraction)
-                    ):
-                        # One call per turn: the others are cut, not lost.
-                        return 0, None
-                    return (
-                        int(getattr(source, "dropped_calls", 0) or 0),
-                        getattr(source, "dropped_reason", None),
+                def tool_call_is_held() -> bool:
+                    return content_tool_translator is not None and bool(
+                        content_tool_translator.buffering_tool_call
+                        or getattr(splitter, "holding_tool_call", False)
                     )
 
-                def tool_calls_were_sent(extraction: Any | None) -> bool:
-                    return bool(
-                        streamed_assistant_tool_calls
-                        or getattr(extraction, "tool_calls", None)
+                def finish_calls_at_stop_string(
+                    generated: dict[str, Any],
+                ) -> list[str]:
+                    """A stop string of the client ended the turn: send the
+                    good calls that the translator holds, report the others."""
+                    nonlocal streamed_assistant_tool_calls
+                    chunks = finish_translated_stream_chunks(
+                        final_parse_follows=False
                     )
+                    stats = generated["stats"]
+                    calls = streamed_assistant_tool_calls
+                    if calls:
+                        stats["tool_calls_emitted"] = len(calls)
+                        stats["tool_parse_status"] = "success"
+                        generated["finish_reason"] = "tool_calls"
+                        stats["finish_reason"] = "tool_calls"
+                    note_dropped_tool_calls(stats, None)
+                    return chunks + dropped_notice_chunks(stats)
 
                 def drain_stream_tokens(
                     tokens: list[int],
@@ -45526,19 +45849,18 @@ def create_app(state: ServerState) -> FastAPI:
                                 stream_progress.phase_meter.note_phase(
                                     decode_phase_for_fields(
                                         (field for field, _text in pieces),
-                                        tool_call_open=bool(
-                                            content_tool_translator is not None
-                                            and content_tool_translator.buffering_tool_call
-                                        ),
+                                        tool_call_open=tool_call_is_held(),
                                     ),
                                     token_timestamp_s,
                                 )
                             if (
                                 hidden_tool_guard_armed
-                                and content_tool_translator is not None
-                                and content_tool_translator.buffering_tool_call
+                                and tool_call_is_held()
                                 and not streamed_tool_deltas_emitted
                                 and not content_tool_translator.tool_argument_in_progress
+                                and not getattr(
+                                    splitter, "tool_argument_in_progress", False
+                                )
                             ):
                                 now_s = time.perf_counter()
                                 if hidden_tool_guard_started_s is None:
@@ -45618,6 +45940,8 @@ def create_app(state: ServerState) -> FastAPI:
                                 stats["stop_sequence_matched"] = (
                                     stop_monitor.matched_stop
                                 )
+                                for chunk in finish_calls_at_stop_string(generated):
+                                    yield mark_sse_sent(chunk)
                                 _attach_dashboard_progress_stats(
                                     state,
                                     request_id=response_id,
@@ -45765,6 +46089,7 @@ def create_app(state: ServerState) -> FastAPI:
                                             yield mark_sse_sent(chunk)
                                 for chunk in finish_translated_stream_chunks(
                                     defer_content_resolution=True,
+                                    model_ended=_model_ended_turn(generated),
                                 ):
                                     yield mark_sse_sent(chunk)
                             raw_generated_text = (
@@ -45779,14 +46104,18 @@ def create_app(state: ServerState) -> FastAPI:
                                     state,
                                     raw_generated_text,
                                     thinking_enabled=thinking_enabled,
+                                    tools=tool_specs,
                                 )
                             )
                             extraction = (
-                                omlx_extract_tool_calls_with_thinking(
+                                _extract_turn_tool_calls(
                                     raw_reasoning_text,
                                     raw_content_text,
                                     state.runtime.tokenizer,
                                     tool_specs,
+                                    thinking_enabled=thinking_enabled,
+                                    model_ended=_model_ended_turn(generated),
+                                    repair_unclosed=repair_unclosed_calls,
                                 )
                                 # Forced final-answer turns already streamed
                                 # sanitized visible text through the buffered
@@ -45852,19 +46181,7 @@ def create_app(state: ServerState) -> FastAPI:
                                 stats["tool_calls_emitted"] = len(
                                     assistant_tool_calls or []
                                 )
-                                dropped_calls, dropped_reason = lost_tool_calls(
-                                    extraction
-                                )
-                                if (
-                                    not dropped_calls
-                                    and stats["tool_parse_status"] == "partial"
-                                ):
-                                    stats["tool_parse_status"] = "parsed"
-                                note_dropped_tool_calls(
-                                    stats,
-                                    dropped=dropped_calls,
-                                    reason=dropped_reason,
-                                )
+                                note_dropped_tool_calls(stats, extraction)
                                 if not bool(
                                     (request_observability or {}).get("warmup")
                                 ) and not _server_console_enabled(state):
@@ -45905,8 +46222,10 @@ def create_app(state: ServerState) -> FastAPI:
                                             state.runtime.tokenizer,
                                         )
                                     )
-                                    and fallback_visible_text
-                                    not in "".join(history_content_chunks)
+                                    and "".join(fallback_visible_text.split())
+                                    not in "".join(
+                                        "".join(history_content_chunks).split()
+                                    )
                                 ):
                                     delta = {"content": fallback_visible_text}
                                     remember_stream_delta(delta)
@@ -46472,6 +46791,8 @@ def create_app(state: ServerState) -> FastAPI:
                                         "early_tool_cancel_used": False,
                                     },
                                 )
+                                for chunk in finish_calls_at_stop_string(generated):
+                                    yield mark_sse_sent(chunk)
                                 generated = attach_response_observability(generated)
                                 _attach_dashboard_progress_stats(
                                     state,
@@ -46512,12 +46833,7 @@ def create_app(state: ServerState) -> FastAPI:
                                         "hidden_generation_repair_used": False,
                                     },
                                 }
-                                dropped_calls, dropped_reason = lost_tool_calls(None)
-                                note_dropped_tool_calls(
-                                    generated["stats"],
-                                    dropped=dropped_calls,
-                                    reason=dropped_reason,
-                                )
+                                note_dropped_tool_calls(generated["stats"], None)
                                 for chunk in dropped_notice_chunks(
                                     generated["stats"]
                                 ):
@@ -46791,6 +47107,49 @@ def create_app(state: ServerState) -> FastAPI:
                     "early_tool_cancel_used": False,
                 },
             )
+            stop_content = nonstream_stop_monitor.emitted_text
+            stop_calls: list[dict[str, Any]] | None = None
+            if tools_active and native_turn_text(stop_content) is not None:
+                # The stop string cut a turn with native calls: send the good
+                # ones, report the others.
+                extraction = _extract_turn_tool_calls(
+                    "",
+                    stop_content,
+                    state.runtime.tokenizer,
+                    tool_specs,
+                    thinking_enabled=thinking_enabled,
+                    model_ended=False,
+                    repair_unclosed=False,
+                )
+                stop_stats = stop_generated["stats"]
+                stop_calls = extraction.tool_calls
+                stop_content = extraction.cleaned_text
+                if stop_calls:
+                    if _request_parallel_tool_calls(request) is False:
+                        stop_calls = stop_calls[:1]
+                    stop_generated["finish_reason"] = "tool_calls"
+                    stop_stats["finish_reason"] = "tool_calls"
+                    stop_stats["tool_calls_emitted"] = len(stop_calls)
+                if extraction.dropped_calls and not (
+                    stop_calls and _request_parallel_tool_calls(request) is False
+                ):
+                    _record_dropped_tool_calls(
+                        stop_stats,
+                        dropped=extraction.dropped_calls,
+                        reason=extraction.dropped_reason,
+                        at_least=extraction.dropped_at_least,
+                        response_id=response_id,
+                    )
+                    stop_stats["unexecuted_tool_call_notice"] = True
+                    stop_content = _append_unexecuted_tool_notice(
+                        stop_content,
+                        _dropped_tool_calls_notice(
+                            extraction.dropped_calls,
+                            extraction.dropped_reason,
+                            at_least=extraction.dropped_at_least,
+                        ),
+                    )
+                stop_stats["tool_parse_status"] = extraction.status
             stop_generated = attach_response_observability(stop_generated)
             # The stop path builds its own result: publish its spans too.
             request_spans.refresh(ttft_clock, stop_generated["stats"])
@@ -46799,8 +47158,10 @@ def create_app(state: ServerState) -> FastAPI:
             )
             stop_message: dict[str, Any] = {
                 "role": "assistant",
-                "content": nonstream_stop_monitor.emitted_text,
+                "content": stop_content,
             }
+            if stop_calls:
+                stop_message["tool_calls"] = stop_calls
             if stop_reasoning_text and not suppress_visible_reasoning:
                 stop_message["reasoning_content"] = stop_reasoning_text
             return JSONResponse(
@@ -46813,7 +47174,7 @@ def create_app(state: ServerState) -> FastAPI:
                         {
                             "index": 0,
                             "message": stop_message,
-                            "finish_reason": "stop",
+                            "finish_reason": "tool_calls" if stop_calls else "stop",
                         }
                     ],
                     "usage": _usage_payload(stop_generated),
@@ -46887,12 +47248,16 @@ def create_app(state: ServerState) -> FastAPI:
                 state,
                 raw_text,
                 thinking_enabled=thinking_enabled,
+                tools=tool_specs,
             )
-            extraction = omlx_extract_tool_calls_with_thinking(
+            extraction = _extract_turn_tool_calls(
                 raw_reasoning_text,
                 raw_content_text,
                 state.runtime.tokenizer,
                 tool_specs,
+                thinking_enabled=thinking_enabled,
+                model_ended=_model_ended_turn(generated),
+                repair_unclosed=str(raw_request.url.path or "") != "/v1/messages",
             )
             tool_calls = extraction.tool_calls
             if (
@@ -46913,10 +47278,12 @@ def create_app(state: ServerState) -> FastAPI:
                 dropped_calls = 0
                 if extraction.status == "partial":
                     generated["stats"]["tool_parse_status"] = "parsed"
+            dropped_at_least = bool(getattr(extraction, "dropped_at_least", False))
             _record_dropped_tool_calls(
                 generated["stats"],
                 dropped=dropped_calls,
                 reason=getattr(extraction, "dropped_reason", None),
+                at_least=dropped_at_least,
                 response_id=response_id,
             )
             generated["stats"]["raw_tool_markup_suppressed"] = bool(
@@ -46968,7 +47335,9 @@ def create_app(state: ServerState) -> FastAPI:
                 assistant_content = _append_unexecuted_tool_notice(
                     assistant_content,
                     _dropped_tool_calls_notice(
-                        dropped_calls, getattr(extraction, "dropped_reason", None)
+                        dropped_calls,
+                        getattr(extraction, "dropped_reason", None),
+                        at_least=dropped_at_least,
                     ),
                 )
                 generated["stats"]["unexecuted_tool_call_notice"] = True
@@ -47010,12 +47379,16 @@ def create_app(state: ServerState) -> FastAPI:
                         ),
                     )
                     generated["stats"]["unexecuted_tool_call_notice"] = True
-                if getattr(extraction, "dropped_reason", None) == "markup_in_value":
+                if dropped_calls > 0:
                     # The only call of the turn: without this the client gets
                     # nothing that says why it did not run.
                     display_text = _append_unexecuted_tool_notice(
                         display_text,
-                        _dropped_tool_calls_notice(dropped_calls, "markup_in_value"),
+                        _dropped_tool_calls_notice(
+                            dropped_calls,
+                            getattr(extraction, "dropped_reason", None),
+                            at_least=dropped_at_least,
+                        ),
                     )
                     generated["stats"]["unexecuted_tool_call_notice"] = True
                 generated["stats"]["tool_parse_fallback"] = True

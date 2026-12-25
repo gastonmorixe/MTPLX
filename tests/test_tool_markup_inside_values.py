@@ -40,7 +40,7 @@ BASH = (
     "<tool_call>\n<function=bash>\n<parameter=command>\nrm -rf build\n"
     "</parameter>\n</function>\n</tool_call>"
 )
-NOTICE = "it contained tool-call markup"
+NOTICE = "a parameter value contained tool-call markup"
 END = "\n</parameter>\n</function>\n</tool_call>"
 
 # The file shows the shape of a call, then an example.
@@ -97,15 +97,15 @@ def test_example_calls_in_a_file_are_never_sent(monkeypatch, lane, before, count
 def test_a_call_without_its_closing_tag_is_never_mixed_with_the_next(
     monkeypatch, lane, before
 ):
-    """The count can be 1 for the two calls, but it is never 0, and no call
-    goes out with the arguments of the other one."""
+    """No call goes out with the arguments of the other one."""
     unclosed = GOOD.replace("/a", "/b").replace("</tool_call>\n", "")
     reply = _run(
         monkeypatch, before + unclosed + GOOD.replace("/a", "/c"), lane, tools=TOOLS
     )
     assert reply.calls == ([("read", {"path": "/a"})] if before else [])
-    assert reply.stats["tool_calls_dropped"] >= 1
-    assert reply.content.count(NOTICE) == 1
+    assert reply.stats["tool_calls_dropped"] == 2
+    assert reply.stats["tool_calls_dropped_reason"] == "unclosed"
+    assert reply.content.count("a call was not closed") == 1
 
 
 @pytest.mark.parametrize("tokenizer", [NATIVE, None], ids=["native", "own"])

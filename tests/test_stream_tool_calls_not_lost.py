@@ -7,8 +7,8 @@ calls while the server reported success:
   in its thinking, so the call lost its envelope;
 * a call that does not agree with the tool schema followed a good call, and the
   stream dropped it;
-* a block nobody can read stood between two good calls, and took the second
-  good call with it.
+* a block nobody can read stood between two good calls, and the calls from
+  there on were lost with no sign.
 
 The tests drive the server with a scripted generation, so no model loads.
 """
@@ -76,7 +76,16 @@ A = ("Read", {"file_path": "/a.py"})
 B = ("Read", {"file_path": "/b.py"})
 C = ("Read", {"file_path": "/c.py"})
 FINISHED = ("Task", {"action": "finished", "id": "7x"})
-NOTICE = "[1 tool call in this reply could not be read and was not run. Send it again.]"
+def _notice(count, why):
+    many = count > 1
+    return (
+        f"[{count} tool call{'s' if many else ''} in this reply "
+        f"{'were' if many else 'was'} not run: {why}. "
+        f"Send {'them' if many else 'it'} again.]"
+    )
+
+
+NOTICE = _notice(2, "a call could not be read")
 
 
 class _Reply:
@@ -187,7 +196,7 @@ def _assert_no_markup(text):
 def _assert_nothing_dropped(reply):
     assert "tool_calls_dropped" not in reply.stats
     assert "tool_calls_dropped_reason" not in reply.stats
-    assert "could not be read" not in reply.content
+    assert "not run" not in reply.content
     assert reply.stats["tool_parse_status"] in {"success", "parsed"}
 
 
@@ -297,32 +306,32 @@ def test_schema_mismatch_before_a_good_call_is_sent(monkeypatch, lane):
     ],
     ids=["unwrapped-text", "no-function"],
 )
-def test_unreadable_block_between_good_calls(monkeypatch, caplog, lane, block, reason):
+def test_nothing_is_sent_from_an_unreadable_block_on(monkeypatch, caplog, lane, block, reason):
     with caplog.at_level(logging.WARNING, logger="mtplx.server.openai"):
         reply = _run(monkeypatch, f"{READ_A}\n{block}\n{READ_B}", lane)
-    assert reply.calls == [A, B]
+    assert reply.calls == [A]
     assert reply.finish == "tool_calls"
-    assert reply.stats["tool_calls_dropped"] == 1
+    assert reply.stats["tool_calls_dropped"] == 2
     assert reply.stats["tool_calls_dropped_reason"] == reason
     assert reply.stats["tool_parse_status"] == "partial"
-    assert reply.stats["tool_calls_emitted"] == 2
+    assert reply.stats["tool_calls_emitted"] == 1
     assert reply.content == NOTICE
     lines = [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()]
     assert len(lines) == 1
-    assert "count=1" in lines[0] and reason in lines[0]
+    assert "count=2" in lines[0] and reason in lines[0]
     assert "secret" not in lines[0]
 
 
-def test_two_unreadable_blocks_are_both_counted(monkeypatch, lane):
+def test_every_call_behind_an_unreadable_block_is_counted(monkeypatch, lane):
     reply = _run(monkeypatch, "\n".join([READ_A, UNREADABLE, UNREADABLE, READ_B]), lane)
-    assert reply.calls == [A, B]
-    assert reply.stats["tool_calls_dropped"] == 2
-    assert reply.content.startswith("[2 tool calls in this reply could not be read")
+    assert reply.calls == [A]
+    assert reply.stats["tool_calls_dropped"] == 3
+    assert reply.content == _notice(3, "a call could not be read")
 
 
 def test_notice_follows_the_text_of_the_reply(monkeypatch, lane):
     reply = _run(monkeypatch, f"Two files.\n\n{READ_A}\n{UNREADABLE}\n{READ_B}", lane)
-    assert reply.calls == [A, B]
+    assert reply.calls == [A]
     assert reply.content == f"Two files.\n\n{NOTICE}"
 
 
@@ -331,9 +340,9 @@ def test_client_without_tool_turn_content_gets_only_the_stats(monkeypatch):
     reply = _run(
         monkeypatch, f"Two files.\n{READ_A}\n{UNREADABLE}\n{READ_B}", ("stream", 4)
     )
-    assert reply.calls == [A, B]
+    assert reply.calls == [A]
     assert reply.content == ""
-    assert reply.stats["tool_calls_dropped"] == 1
+    assert reply.stats["tool_calls_dropped"] == 2
     assert reply.stats["tool_parse_status"] == "partial"
 
 
@@ -388,19 +397,19 @@ def test_last_call_cut_in_a_value_is_counted(monkeypatch, lane):
     assert reply.stats["tool_calls_dropped"] == 1
     assert reply.stats["tool_calls_dropped_reason"] == "unclosed"
     assert reply.stats["tool_parse_status"] == "partial"
-    assert NOTICE in reply.content
+    assert reply.content == _notice(1, "a call was not closed")
 
 
-def test_only_unreadable_calls_keep_the_existing_fallback(monkeypatch, lane):
+def test_a_turn_with_only_an_unreadable_call_says_so(monkeypatch, lane):
     reply = _run(monkeypatch, UNREADABLE, lane)
     assert reply.calls == []
     assert reply.stats["tool_parse_status"] == "malformed_as_content"
     assert reply.stats["tool_calls_dropped"] == 1
-    assert "could not be read" not in reply.content
+    assert reply.content == _notice(1, "a call could not be read")
 
 
 @pytest.mark.parametrize("step", STEPS)
-def test_messages_client_sees_the_notice_and_both_calls(monkeypatch, step):
+def test_messages_client_sees_the_notice_and_the_good_call(monkeypatch, step):
     text = f"{READ_A}\n{UNREADABLE}\n{READ_B}"
     size = step or len(text)
 
@@ -412,8 +421,8 @@ def test_messages_client_sees_the_notice_and_both_calls(monkeypatch, step):
         for start in range(0, len(text), size):
             deltas += translator.feed("content", text[start : start + size])
         deltas += translator.finish()
-        assert translator.dropped_calls == 1
-        deltas.append({"content": oa._dropped_tool_calls_notice(1)})
+        assert translator.dropped_calls == 2
+        deltas.append({"content": oa._dropped_tool_calls_notice(2)})
         for delta in deltas:
             chunk = {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
             yield f"data: {json.dumps(chunk)}\n\n"
@@ -446,5 +455,5 @@ def test_messages_client_sees_the_notice_and_both_calls(monkeypatch, step):
     stopped = [e["index"] for e in events if e["type"] == "content_block_stop"]
     assert sorted(stopped) == sorted(blocks)
     uses = [json.loads(b["out"]) for b in blocks.values() if b["type"] == "tool_use"]
-    assert uses == [A[1], B[1]]
+    assert uses == [A[1]]
     assert [b["out"] for b in blocks.values() if b["type"] == "text"] == [NOTICE]
