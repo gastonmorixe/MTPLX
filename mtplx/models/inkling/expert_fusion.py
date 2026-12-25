@@ -104,7 +104,7 @@ inline float fused_quantize(float x, float peak, uint lane) {
         return simd_shuffle(be, first) < simd_shuffle(ae, first) ? b : a;
     } else {
         float top = simd_max(abs(x));
-        float scale = top > 0 ? exp2(ceil(log2(top / 448.0f))) : 1.0f;
+        float scale = top > 0 ? ldexp(1.0f, int(ceil(log2(top / 448.0f)))) : 1.0f;
         return fused_e4m3(x / scale) * scale;
     }
 }
