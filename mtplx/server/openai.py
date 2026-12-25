@@ -47981,6 +47981,9 @@ def create_app(state: ServerState) -> FastAPI:
         else:
             reasoning_text = ""
             if extraction is not None and extraction.status == "malformed_as_content":
+                # The text in front of a refused call can stand in the thinking.
+                if not suppress_visible_reasoning:
+                    reasoning_text = raw_reasoning_text.strip()
                 # The strict reader gives text without calls: it is complete.
                 display_text = (
                     extraction.cleaned_text
@@ -47991,6 +47994,9 @@ def create_app(state: ServerState) -> FastAPI:
                     )
                 )
                 display_text = _strip_mtplx_internal_continuation_markers(display_text)
+                if not thinking_closed and display_text.startswith(reasoning_text):
+                    # The splitter gave this text to the answer too.
+                    reasoning_text = ""
                 fallback_reason = extraction.malformed_reason or "malformed_tool_call"
                 fallback_kind = _tool_parse_counter_key(fallback_reason)
                 if fallback_kind == "unknown_tool_name":

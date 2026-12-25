@@ -2176,6 +2176,7 @@ def test_the_notice_of_a_reply_that_was_cut_in_the_thinking(monkeypatch):
             assert _lost(reply)[2] == "cut_off_in_thinking"
             assert reply.content.endswith(CUT_NOTICE)
             assert "again.]" not in reply.content
+            assert "Plan:" in reply.reasoning + reply.content
         # A call with no parameters cannot be cut: it is sent, and the notice
         # says that, so that the model does not send it again.
         text = f"Plan: {NO_ARGUMENTS}{BASH}"
@@ -2187,3 +2188,18 @@ def test_the_notice_of_a_reply_that_was_cut_in_the_thinking(monkeypatch):
         # The thinking closed: a call in the answer was cut.
         reply = _run(monkeypatch, f"Plan.</think>{open_call}", lane, thinking=True, tools=TOOLS)
         assert _lost(reply)[2] == "reply_cut_off"
+
+
+def test_the_sentence_in_front_of_a_refused_call_stays(monkeypatch):
+    unknown = BASH.replace("function=bash", "function=nosuch")
+    for call in (unknown, f"{BASH}\n</tool_call>"):
+        for start in ("I list it.", "I list it.</think>"):
+            for reply in _run_all(monkeypatch, start + call, thinking=True):
+                text = f"{reply.reasoning}|{reply.content}"
+                # A tool turn without streaming shows no thinking, as before.
+                assert reply.calls or text.count("I list it.") == 1, text
+    # The splitter gives "Plan." to the answer here: it must stand there one time.
+    cut = w(f"{BASH}\n</think>\nthe rest")
+    for reply in _run_all(monkeypatch, f"Plan.\n{cut}{BASH}", thinking=True):
+        assert _reported(reply)
+        assert f"{reply.reasoning}|{reply.content}".count("Plan.") == 1
