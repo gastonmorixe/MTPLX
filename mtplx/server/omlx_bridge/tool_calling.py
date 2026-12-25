@@ -23,6 +23,7 @@ from mtplx.server.omlx_bridge.native_turn import (
     Convert,
     calls_left_in_reasoning,
     check_parameters,
+    has_rest_of_a_call,
     lost_calls_in_reasoning,
     read_native_turn,
 )
@@ -140,16 +141,27 @@ class ToolCallExtraction:
     left_in_reasoning: int = 0
 
 
+def dump_tool_arguments(arguments: dict[str, Any]) -> str:
+    """JSON text that a response can hold: half of a character pair, which
+    UTF-8 cannot write, stays an escape."""
+    text = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(arguments, separators=(",", ":"))
+    return text
+
+
 def _serialize_tool_call_arguments(arguments: Any) -> str:
     if isinstance(arguments, dict):
-        return json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+        return dump_tool_arguments(arguments)
     if isinstance(arguments, str):
         try:
             parsed = json.loads(arguments)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             parsed = None
         if isinstance(parsed, dict):
-            return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+            return dump_tool_arguments(parsed)
     return "{}"
 
 
@@ -202,7 +214,7 @@ def _coerce_json_tool_payload(parsed: Any) -> dict[str, Any] | None:
 def _parse_json_tool_payload(content: str) -> dict[str, Any] | None:
     try:
         parsed = json.loads(content)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     return _coerce_json_tool_payload(parsed)
 
@@ -220,7 +232,7 @@ def _parse_bare_tool_payload(content: str) -> dict[str, Any] | None:
     raw_args = next((group for group in match.groups()[1:] if group), "{}")
     try:
         arguments = json.loads(raw_args)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         arguments = {"_raw": raw_args}
     return _tool_call(name, arguments)
 
@@ -240,7 +252,7 @@ def _decode_xml_parameter_value(value: str, schema: dict[str, Any] | None) -> An
         text = value.strip()
         try:
             return json.loads(text)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return text
     schema_type = schema.get("type") if isinstance(schema, dict) else None
     schema_types = (
@@ -257,7 +269,7 @@ def _decode_xml_parameter_value(value: str, schema: dict[str, Any] | None) -> An
         return "" if schema_types else value
     try:
         return json.loads(decode_escaped_tool_text(text))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return decode_escaped_tool_text(value)
 
 
@@ -313,7 +325,7 @@ def _parse_xml_tool_calls(
                     if body.startswith("{"):
                         try:
                             parsed_body = json.loads(body)
-                        except (TypeError, ValueError):
+                        except (TypeError, ValueError, RecursionError):
                             parsed_body = None
                     if isinstance(parsed_body, dict):
                         params = parsed_body
@@ -346,7 +358,7 @@ def _parse_xml_tool_calls(
                 value = param.group(2).strip()
                 try:
                     params[key] = json.loads(value)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, RecursionError):
                     params[key] = value
             if not params and invoke_match.group(2).strip():
                 malformed_reason = (
@@ -384,7 +396,7 @@ def _parse_xml_tool_calls(
                     value = pair.group(2).strip()
                     try:
                         params[key] = json.loads(value)
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, RecursionError):
                         params[key] = value
                     residue_parts.append(body[cursor:pair.start()])
                     cursor = pair.end()
@@ -422,7 +434,7 @@ def _parse_namespaced_tool_calls(text: str) -> tuple[str, list[dict[str, Any]] |
                 value = param.group(2).strip()
                 try:
                     params[param.group(1)] = json.loads(value)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, RecursionError):
                     params[param.group(1)] = value
             if not params and invoke.group(2).strip():
                 # No fabricated {}-arguments calls from unread bodies (#170).
@@ -489,7 +501,7 @@ def _decode_suffixed_argument(
         return text
     try:
         return json.loads(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return text
 
 
@@ -595,7 +607,7 @@ def _parse_bracket_tool_calls(text: str) -> tuple[str, list[dict[str, Any]] | No
         if args_text:
             try:
                 arguments = json.loads(args_text)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 arguments = {}
         calls.append(_tool_call(name, arguments))
     if not calls:
@@ -797,20 +809,14 @@ def _function_body_is_blank(envelope: str) -> bool:
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
-_OTHER_DIALECT_RE = re.compile(
-    r"<tool_calls?:[A-Za-z_][\w.-]*>|<[A-Za-z_][\w.-]*:tool_call>"
-    r"|\[(?:Calling tool|Tool call):\s*[A-Za-z_][\w.-]*(?:\(\{.*?\}\))?\]"
-    r"|</invoke>\s*</tool_call>|</arg_value>\s*</tool_call>|"
-    + re.escape(PYTHONIC_TOOL_CALL_START),
-    re.DOTALL,
-)
 
 
 def native_turn_text(text: str) -> str | None:
-    """``text`` without its thinking blocks when its first call is native.
+    """``text`` without its thinking blocks when it has a native call.
 
-    Only thinking in front of the call is removed: "<think>" in a value is
-    part of the value.
+    The strict reader then has the text, also when a call in an other format
+    stands beside it. Only thinking in front of the call is removed:
+    "<think>" in a value is part of the value.
     """
     while True:
         opener = NATIVE_OPENER_RE.search(text)
@@ -818,11 +824,8 @@ def native_turn_text(text: str) -> str | None:
             return None
         think = _THINK_BLOCK_RE.search(text)
         if think is None or think.start() > opener.start():
-            break
+            return text
         text = text[: think.start()] + text[think.end() :]
-    if _OTHER_DIALECT_RE.search(text[: opener.start()]):
-        return None
-    return text
 
 
 def _convert_native_call(tools: list[dict[str, Any]] | None) -> Convert:
@@ -873,6 +876,7 @@ def parse_tool_calls(
             convert or _convert_native_call(tools),
             model_ended=model_ended,
             repair_unclosed=repair_unclosed,
+            names=_allowed_tool_names(tools),
         )
         return ToolCallExtraction(
             cleaned_text=(turn.before + turn.after).strip(),
@@ -984,7 +988,7 @@ def parse_tool_calls(
                                     recovered_args = json.loads(
                                         candidate_fn.get("arguments") or "{}"
                                     )
-                                except (TypeError, ValueError):
+                                except (TypeError, ValueError, RecursionError):
                                     recovered_args = None
                                 break
                         if recovered_args:
@@ -1150,8 +1154,11 @@ def extract_tool_calls_with_thinking(
             native_thinking,
             answered=bool(calls or regular_content.strip()),
             closed=thinking_closed,
+            names=_allowed_tool_names(tools),
         )
-        if lost and (calls or not regular_content.strip()):
+        rest = left > 0 and has_rest_of_a_call(regular_content)
+        lost = max(lost, int(rest))
+        if lost and (rest or calls or not regular_content.strip()):
             dropped = (dropped[0] + lost, True, dropped[2] or "left_in_reasoning")
             status = "partial" if calls else "malformed_as_content"
             malformed = malformed or "tool call left in the reasoning"

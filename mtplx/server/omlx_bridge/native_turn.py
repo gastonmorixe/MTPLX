@@ -27,6 +27,8 @@ TEXT_BETWEEN = "text_between_calls"
 CUT_REPLY = "reply_cut_off"
 UNDECLARED = "undeclared_parameter"
 OPEN_PARAMETER = "parameter_not_closed"
+XML_CLOSERS = "xml_closers_in_value"
+OTHER_FORMAT = "other_format"
 
 # The exact shapes of a call in the usual form. All other text is plain, also
 # "<functional>", "List<Parameter>" and "<parameter name="rate">".
@@ -56,6 +58,10 @@ _CLOSE_TAG_RE = re.compile(r"</tool_call>", re.IGNORECASE)
 _FUNCTION_RE = re.compile(
     r'<function(?:=\s*([^<>\s]+)|\s+name="([^"<>]+)")\s*>\s*', re.IGNORECASE
 )
+_JSON_NAME_RE = re.compile(r'"(?:name|tool|function|call)"\s*:\s*"([^"]+)"')
+_JSON_KEY_RE = re.compile(r'\{\s*"')
+_PARAMETER_BEGIN_RE = re.compile(r"<parameter(?:=|\s+name=)", re.IGNORECASE)
+_FUNCTION_JSON_RE = re.compile(r'<function[^<>]*>\s*\{\s*"', re.IGNORECASE)
 _FUNCTION_CLOSE_RE = re.compile(r"\s*</function>", re.IGNORECASE)
 _PARAMETER_RE = re.compile(r"\s*<parameter=\s*([^<>\s]+)\s*>", re.IGNORECASE)
 _NAMED_PARAMETER_RE = re.compile(
@@ -73,7 +79,43 @@ _CLOSING_TAGS_RE = re.compile(
 )
 _END_RE = re.compile(r"\s*\Z")
 _TEXT_RE = re.compile(r"\S")
-_JSON = json.JSONDecoder()
+_THINK_CLOSE_RE = re.compile(r"</think\s*>", re.IGNORECASE)
+_CALL_LAYOUT_RE = re.compile(
+    r"<tool_call>[ \t]*\n\s*<function=[^<>\s]+>[ \t]*\n", re.IGNORECASE
+)
+_NAMELESS_RE = re.compile(r"<tool_call>\s*<function>", re.IGNORECASE)
+
+# The begin of a real call in an other format: a name and its first argument,
+# not only the marker. The strict reader never sends one, it only reports it.
+_OTHER_CALL_RE = re.compile(
+    r"\[(?:Calling tool|Tool call):\s*[A-Za-z_][\w.-]*\(\s*(?P<json>)(?=\{)"
+    r"|<\|tool_call_start\|>\s*\[?\s*(?P<python>)[A-Za-z_][\w.]*\("
+    r"|<(?P<space>[A-Za-z_][\w.-]*):tool_call>\s*<invoke\s"
+    r"|<tool_calls(?P<calls>:[A-Za-z_][\w.-]*)>\s*<tool_call:"
+    r"|<tool_call(?P<call>:[A-Za-z_][\w.-]*)>\s*[A-Za-z_][\w.-]*\s*<(?:tool_sep|arg_key)"
+    r"|<tool_call>\s*[A-Za-z_][\w.-]*\s*(?P<pairs><arg_key>)"
+    r"|<tool_call>\s*(?P<invoke><invoke\s)",
+    re.IGNORECASE,
+)
+_OTHER_ENDS = {
+    "json": r"\s*\)\s*\]",
+    "python": r"<\|tool_call_end\|>",
+    "space": r"</{}:tool_call>",
+    "calls": r"</tool_calls{}>",
+    "call": r"</tool_call{}>",
+    "pairs": r"</arg_value>\s*</tool_call>",
+    "invoke": r"</invoke>\s*</tool_call>",
+}
+
+
+def _parse_int(digits: str) -> Any:
+    try:
+        return int(digits)
+    except ValueError:  # More digits than Python converts: keep the text.
+        return digits
+
+
+_JSON = json.JSONDecoder(parse_int=_parse_int)
 
 # (name, [(key, raw text)] or a JSON object) -> (name, arguments, why the
 # arguments do not agree with the schema, or None).
@@ -143,6 +185,8 @@ class _Refusal:
     detail: str
     at_end: bool = False
     declared: tuple[str, ...] = ()
+    # This shows that a value before ``start`` was cut.
+    cut: bool = False
 
 
 @dataclass
@@ -367,7 +411,17 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
         _Block(start, position, name, pairs, can_be_cut=bool(pairs)),
         needs_function=True,
     )
-    if isinstance(block, _Block) and block.repaired and pairs:
+    if isinstance(block, _Refusal):
+        function_end = _FUNCTION_CLOSE_RE.match(text, position)
+        if block.code == UNREADABLE and pairs and function_end is not None:
+            following = NATIVE_OPENER_RE.search(text, function_end.end())
+            if _PARAMETER_CLOSE_RE.search(
+                text, function_end.end(), following.start() if following else len(text)
+            ):
+                # XML in the value ended it. The same call again fails again.
+                block.code = XML_CLOSERS
+        return block
+    if block.repaired and pairs:
         # The reply ends at the last closing tag that was read. That tag can
         # belong to an XML element inside the value.
         value = pairs[-1][1]
@@ -386,15 +440,127 @@ def native_block_end(text: str, start: int) -> tuple[int | None, bool]:
 
 
 def _has_orphan_closer(text: str) -> bool:
-    """True when ``text`` closes an element that it did not open."""
+    """True when ``text`` closes an element that it did not open.
+
+    Only a native opener that stands where a call has it counts: at the start
+    of a line, directly behind an other tag, or with its function on the next
+    line. One in a sentence is prose, and must not hide the closing tag of a
+    call that was cut. Inline code is prose too: a real tag never has it. A
+    JSON object shows its own end, so the tags in it are only text."""
+    parts, position = [], 0
+    while (opener := NATIVE_OPENER_RE.search(text, position)) is not None:
+        end = opener.end()
+        if opener.group().endswith("{"):
+            read = _read_json(text, end - 1)
+            if read is not None:
+                parts.append(text[position:end])
+                position = read[1]
+                continue
+        parts.append(text[position:end])
+        position = end
+    text = _without_inline_code("".join((*parts, text[position:])))
     depth = {"tool_call": 0, "function": 0, "parameter": 0}
+    end, structure = 0, True
     for tag in TAG_RE.finditer(text):
         name = tag.group().lower()
         kind = _TAG_KIND_RE.search(name).group()
-        depth[kind] += -1 if name.startswith("</") else 1
-        if depth[kind] < 0:
-            return True
+        start = tag.start()
+        between = text[end:start]
+        behind_tag = structure and not between.strip()
+        # A tag before ``between`` on the same line is text in this line.
+        in_line = end > 0 and "\n" not in between
+        in_line = in_line or bool(between.rpartition("\n")[2].strip())
+        end, structure = tag.end(), True
+        if name.startswith("</"):
+            depth[kind] -= 1
+            if depth[kind] < 0:
+                return True
+            continue
+        if name == "<tool_call>" or "=" in name.split(" ")[0]:
+            if (
+                in_line and not behind_tag and not _CALL_LAYOUT_RE.match(text, start)
+            ) or _NAMELESS_RE.match(text, start):
+                structure = False
+                continue
+        depth[kind] += 1
     return False
+
+
+def _without_inline_code(text: str) -> str:
+    """``text`` with spaces for its inline code: each index stays the same."""
+    return _INLINE_CODE_RE.sub(lambda code: " " * len(code.group()), text)
+
+
+def _other_call_end(text: str, call: re.Match[str]) -> int | None:
+    """The end of a complete call in an other format, or None."""
+    position = call.end()
+    form = next(name for name in _OTHER_ENDS if call.group(name) is not None)
+    if form == "json":
+        read = _read_json(text, position)
+        if read is None:
+            return None
+        end = re.compile(_OTHER_ENDS[form]).match(text, read[1])
+    else:
+        closer = _OTHER_ENDS[form].format(re.escape(call.group(form)))
+        end = re.compile(closer, re.IGNORECASE).search(text, position)
+    return None if end is None else end.end()
+
+
+def _other_calls(text: str) -> list[tuple[int, int]]:
+    """Where the complete calls in an other format stand in prose."""
+    prose = _without_inline_code(text)
+    found = []
+    position = 0
+    while (call := _OTHER_CALL_RE.search(prose, position)) is not None:
+        end = _other_call_end(text, call)
+        if end is not None:
+            found.append((call.start(), end))
+        position = end or call.end()
+    return found
+
+
+def _cut_out(text: str, spans: list[tuple[int, int]], end: int) -> str:
+    """``text`` up to ``end`` without ``spans``."""
+    parts, position = [], 0
+    for start, stop in spans:
+        if start < end:
+            parts.append(text[position:start])
+            position = stop
+    return "".join((*parts, text[position:end]))
+
+
+def _find_first_call(
+    text: str,
+) -> tuple[int | None, list[tuple[int, int]], _Refusal | None]:
+    """(the first native opener that is not inside a call of an other format,
+    the complete calls of other formats in front of it, a refusal)."""
+    others: list[tuple[int, int]] = []
+    position = 0
+    first = NATIVE_OPENER_RE.search(text)
+    prose = _without_inline_code(text[: first.start()]) if first else ""
+    while first is not None:
+        call = _OTHER_CALL_RE.search(prose, position)
+        if call is None:
+            break
+        end = _other_call_end(text, call)
+        if end is None:
+            between = text[call.end() : first.start()]
+            is_xml = call["json"] is None and call["python"] is None
+            if is_xml or "\n" not in between:
+                # The native opener can stand inside this call.
+                return first.start(), others, _Refusal(
+                    call.start(), OTHER_FORMAT, "unclosed call in another format"
+                )
+            position = call.end()
+            continue
+        others.append((call.start(), end))
+        position = end
+        if end > first.start():
+            first = NATIVE_OPENER_RE.search(text, end)
+            prose = " " * end + _without_inline_code(
+                text[end : first.start() if first else len(text)]
+            )
+    return (None if first is None else first.start()), others, None
 
 
 def _count_calls(text: str, position: int) -> tuple[int, bool]:
@@ -431,41 +597,63 @@ def read_native_turn(
     *,
     model_ended: bool = True,
     repair_unclosed: bool = True,
+    names: Collection[str] = (),
 ) -> NativeTurn:
     """Read ``text`` from its first native opener to the end of the turn.
 
     ``model_ended`` is False when something else than the end token of the
     model ended the turn (a stop string, the token limit, a cancel): no call
-    from the first one with a value on is then sent.
+    from the first one with a value on is then sent. ``names``: the tools of
+    the request. A call in an other format is never sent, only reported.
     """
-    first = NATIVE_OPENER_RE.search(text)
-    if first is None:
+    if NATIVE_OPENER_RE.search(text) is None:
         return NativeTurn(before=text)
-    turn = NativeTurn(before=text[: first.start()])
+    first, others, refusal = _find_first_call(text)
+    begin = len(text) if first is None else first
+    if refusal is not None:
+        begin = refusal.start
     blocks: list[_Block] = []
-    refusal: _Refusal | None = None
     # Prose can name the tags in inline code.
-    prose = _INLINE_CODE_RE.sub(lambda code: " " * len(code.group()), turn.before)
+    prose = _without_inline_code(text[:begin])
+    for start, end in others:
+        prose = prose[:start] + " " * (end - start) + prose[end:]
     if (broken := _OPEN_RE.search(prose)) and _CLOSE_TAG_RE.search(
         prose, broken.end()
     ):
         # A whole block in front of the first call that is no call.
-        turn.before = text[: broken.start()]
-        refusal = _Refusal(
-            broken.start(), UNRECOGNIZED, "unrecognized <tool_call> payload"
-        )
-    position = first.start()
+        begin = broken.start()
+        refusal = _Refusal(begin, UNRECOGNIZED, "unrecognized <tool_call> payload")
+    turn = NativeTurn(before=_cut_out(text, others, begin))
+    position = begin
     while refusal is None:
         if (found := _TEXT_RE.search(text, position)) is None:
             break
         start = found.start()
+        if (other := _OTHER_CALL_RE.match(text, start)) is not None:
+            end = _other_call_end(text, other)
+            if end is not None:
+                others.append((start, end))
+                position = end
+                continue
+        if (think := _THINK_CLOSE_RE.match(text, start)) is not None:
+            position = think.end()  # A lone tag between two calls is no text.
+            continue
         if _OPEN_RE.match(text, start) is None:
-            if NATIVE_OPENER_RE.search(text, start):
+            following = NATIVE_OPENER_RE.search(text, start)
+            gap = text[start : following.start() if following else len(text)]
+            if _CLOSING_TAGS_RE.search(gap):
+                # A clean call has its own closing tags: a value was cut.
+                refusal = _Refusal(
+                    start, MARKUP_IN_VALUE, "orphan closing tags", cut=True
+                )
+            elif following:
                 refusal = _Refusal(start, TEXT_BETWEEN, "text between tool calls")
-            elif _has_orphan_closer(text[start:]):
+            elif _has_orphan_closer(gap):
                 refusal = _Refusal(start, MARKUP_IN_VALUE, "orphan closing tags")
             else:
-                turn.after = text[start:]
+                spans = _other_calls(gap)
+                others.extend((start + a, start + b) for a, b in spans)
+                turn.after = _cut_out(gap, spans, len(gap))
             break
         if _END_RE.match(text, start + len("<tool_call>")):
             break  # A lone opener at the end: no call was begun.
@@ -478,6 +666,9 @@ def read_native_turn(
         except TwoReadings as exc:
             refusal = _Refusal(start, exc.code, exc.detail, declared=exc.declared)
             break
+        if names and name not in names and any(b.can_be_cut for b in blocks):
+            refusal = _Refusal(start, MARKUP_IN_VALUE, "undeclared tool behind a value")
+            break
         if block.repaired and (not repair_unclosed or mismatch):
             refusal = _Refusal(start, UNCLOSED, mismatch or "unclosed <tool_call> block")
             break
@@ -489,23 +680,32 @@ def read_native_turn(
     if not model_ended:
         # The closing tags that show a cut value can be missing, so no call
         # from the first one with a value on is safe.
+        at = None if refusal is None else refusal.start
         for index, block in enumerate(blocks):
             if block.raw:
-                refusal = refusal or _Refusal(block.start, CUT_REPLY, "")
-                refusal.start = block.start
+                at = block.start
                 turn.after = ""
                 del blocks[index:]
                 break
-        if refusal is not None:
-            refusal.code = CUT_REPLY
-            refusal.detail = refusal.detail or "the reply was cut off"
-            refusal.declared = ()
+        if at is not None:
+            detail = refusal.detail if refusal else "the reply was cut off"
+            refusal = _Refusal(at, CUT_REPLY, detail)
     if refusal is None:
+        if others:
+            turn.lost, turn.reason = len(others), OTHER_FORMAT
+            turn.detail = "a call in another format"
         return turn
     start = refusal.start
     turn.reason, turn.detail = refusal.code, refusal.detail
     turn.declared = refusal.declared
-    orphan = _has_orphan_closer(text[refusal.start :])
+    # An example with an invented name also shows that a value was cut.
+    following = NATIVE_OPENER_RE.search(text, refusal.start)
+    name = following and block_tool_name(text, following.start())
+    orphan = (
+        refusal.cut
+        or _has_orphan_closer(text[refusal.start :])
+        or bool(names and name and convert(name, {})[0] not in names)
+    )
     if orphan and model_ended:
         # Some value before this point was cut. The first block with a value
         # can be that block, so no block from there on is safe.
@@ -518,7 +718,7 @@ def read_native_turn(
     del turn.calls[len(blocks) :]
     if not turn.calls:
         turn.mismatch = None
-    if turn.reason == MARKUP_IN_VALUE or orphan:
+    if turn.reason in (MARKUP_IN_VALUE, OTHER_FORMAT) or orphan:
         # All the text from there on can be one call.
         turn.lost, turn.at_least = 1, True
     else:
@@ -528,33 +728,85 @@ def read_native_turn(
             UNDECLARED,
             OPEN_PARAMETER,
         )
+    turn.lost += sum(other < start for other, _ in others)
     return turn
+
+
+def block_tool_name(text: str, start: int) -> str | None:
+    """The tool name of the block whose ``<tool_call>`` is at ``start``.
+
+    None when the text only names the tags: a call has a tag, a JSON object
+    or a new line behind its function tag, and not a sentence."""
+    position = _OPEN_RE.match(text, start).end()
+    if text.startswith("{", position):
+        name = _JSON_NAME_RE.search(text, position, position + 512)
+        return name and name.group(1)
+    function = _FUNCTION_RE.match(text, position)
+    if function is None:
+        return None
+    rest = text[function.end() : function.end() + 1]
+    if rest and rest not in "<{" and "\n" not in function.group():
+        return None
+    return function.group(1) or function.group(2)
+
+
+def _blocks_in_reasoning(text: str) -> tuple[list[tuple[str, int, int]], int]:
+    """((name, start, end) of each whole block, where the scan ended)."""
+    blocks: list[tuple[str, int, int]] = []
+    position = 0
+    while (opener := NATIVE_OPENER_RE.search(text, position)) is not None:
+        start, position = opener.start(), opener.end()
+        if opener.group().endswith("{"):
+            block = read_block(text, start)
+            if isinstance(block, _Block) and not block.repaired:
+                position = block.end
+                blocks.append((block.name, start, position))
+            continue
+        whole = _BLOCK_IN_TEXT_RE.match(text, start)
+        if whole is not None:
+            position = whole.end()
+            blocks.append((whole.group(1) or whole.group(2), start, position))
+        elif _CLOSE_TAG_RE.search(text, position) is None:
+            return blocks, start
+    return blocks, position
 
 
 def calls_left_in_reasoning(text: str, names: Collection[str]) -> int:
     """How many whole blocks of a declared tool stand in the reasoning."""
     declared = {name.lower() for name in names}
     return sum(
-        (block.group(1) or block.group(2)).lower() in declared
-        for block in _BLOCK_IN_TEXT_RE.finditer(text)
+        name.lower() in declared for name, _, _ in _blocks_in_reasoning(text)[0]
     )
 
 
+def has_rest_of_a_call(text: str) -> bool:
+    """True when an answer has the closing tags of a call that it did not
+    open: a "</think>" in a value then ended the thinking."""
+    first = _OPEN_RE.search(text)
+    rest = text[: first.start()] if first else text
+    return _CLOSING_TAGS_RE.search(_without_inline_code(rest)) is not None
+
+
 def lost_calls_in_reasoning(
-    text: str, *, answered: bool, closed: bool = False
+    text: str, *, answered: bool, closed: bool = False, names: Collection[str] = ()
 ) -> int:
     """Whole blocks that stayed in the reasoning, but were possibly calls.
 
     A block with text behind it is an example. It counts only when the turn
     then gave no answer and no call. With ``closed``, "</think>" ended the
-    reasoning, so a block at its end is a draft of what followed.
+    reasoning, so a block at its end is a draft of what followed. Without it,
+    a call of a declared tool that the reply does not end was cut.
     """
-    blocks = list(_BLOCK_IN_TEXT_RE.finditer(text))
-    if not blocks:
-        return 0
+    blocks, scanned = _blocks_in_reasoning(text)
     lost = 0
-    for block in blocks:
-        rest = text[block.end() : block.end() + 256].lstrip()
+    opener = NATIVE_OPENER_RE.match(text, scanned)
+    if opener is not None and not closed and "\n```" not in text[scanned:]:
+        name = block_tool_name(text, scanned)
+        lost += (name or "").lower() in {known.lower() for known in names}
+    if not blocks:
+        return lost
+    for _name, _start, end in blocks:
+        rest = text[end : end + 256].lstrip()
         if (not rest or _OPEN_RE.match(rest)) and not (closed and answered):
             lost += 1
     if not lost and (
@@ -564,3 +816,15 @@ def lost_calls_in_reasoning(
     ):
         lost = 1
     return lost
+
+
+def value_begins(text: str, start: int, end: int) -> bool:
+    """True when the block at ``start`` begins a value in front of ``end``, so
+    that the text at ``end`` can be a part of that value."""
+    position = _OPEN_RE.match(text, start).end()
+    if text.startswith("{", position):
+        return _JSON_KEY_RE.match(text, position) is not None
+    return (
+        _PARAMETER_BEGIN_RE.search(text, position, end) is not None
+        or _FUNCTION_JSON_RE.match(text, position) is not None
+    )

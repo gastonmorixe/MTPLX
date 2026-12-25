@@ -109,10 +109,15 @@ def test_unreadable_call_alone_never_becomes_an_empty_call(tokenizer) -> None:
 
 @pytest.mark.parametrize("tokenizer", [NATIVE, None], ids=["native", "own"])
 def test_undeclared_name_beside_a_declared_one_reaches_the_client(tokenizer) -> None:
+    text = call("unknown_tool", x="1") + "\n" + call("read", path="/a")
+    result = parse_tool_calls(text, tokenizer, TOOLS)
+    assert [name for name, _ in sent(result)] == ["unknown_tool", "read"]
+    assert result.dropped_calls == 0
+    # Behind a value, it can be an example that this value holds.
     text = call("read", path="/a") + "\n" + call("unknown_tool", x="1")
     result = parse_tool_calls(text, tokenizer, TOOLS)
-    assert [name for name, _ in sent(result)] == ["read", "unknown_tool"]
-    assert result.dropped_calls == 0
+    assert (sent(result), result.dropped_calls) == ([], 1)
+    assert (result.dropped_reason, result.dropped_at_least) == ("markup_in_value", True)
 
 
 @pytest.mark.parametrize("tokenizer", [NATIVE, None], ids=["native", "own"])

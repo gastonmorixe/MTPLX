@@ -261,15 +261,23 @@ from mtplx.server.omlx_bridge import (
 from mtplx.server.omlx_bridge.native_turn import (
     MARKUP_IN_VALUE,
     NATIVE_OPENER_RE,
+    OTHER_FORMAT,
     TAG_RE as NATIVE_TOOL_TAG_RE,
     UNCLOSED,
+    UNREADABLE,
+    XML_CLOSERS,
+    TwoReadings,
+    block_tool_name as native_block_tool_name,
     check_parameters,
     native_block_end,
+    read_block as read_native_block,
     read_native_turn,
+    value_begins as native_value_begins,
 )
 from mtplx.server.omlx_bridge.tool_calling import (
     PYTHONIC_TOOL_CALL_END,
     PYTHONIC_TOOL_CALL_START,
+    dump_tool_arguments,
     native_turn_text,
     decode_escaped_tool_text as _decode_escaped_tool_text,
     order_tool_arguments_for_client_display as _order_tool_arguments_for_client_display,
@@ -7956,6 +7964,11 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
         )
 
     def idle_event() -> str:
+        """A real event with no text. Claude Code does not count a ping, so
+        without an open block this opens a thinking block, as the keep-alive
+        before the first token does."""
+        nonlocal active_thinking_index, next_block_index, opened_any_block
+        opened = ""
         """An empty delta in the open block, or a ping when none is open."""
         open_tool = next(
             (
@@ -7974,8 +7987,15 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
             index = int(open_tool)
             delta = {"type": "input_json_delta", "partial_json": ""}
         else:
-            return _anthropic_sse("ping", {"type": "ping"})
-        return _anthropic_sse(
+            index = active_thinking_index = next_block_index
+            next_block_index += 1
+            opened_any_block = True
+            opened = start_content_block(
+                index,
+                {"type": "thinking", "thinking": "", "signature": "mtplx-reasoning"},
+            )
+            delta = {"type": "thinking_delta", "thinking": ""}
+        return opened + _anthropic_sse(
             "content_block_delta",
             {"type": "content_block_delta", "index": index, "delta": delta},
         )
@@ -8563,6 +8583,14 @@ _DROPPED_TOOL_CALL_REASONS = {
     "undeclared_parameter": ("a call has a parameter that the tool does not have", ""),
     "left_in_reasoning": ("a call was inside the thinking", ""),
 }
+# With these, the same call again fails again: the text says what to do.
+_DROPPED_TOOL_CALL_ADVICE = {
+    XML_CLOSERS: (
+        'a parameter value contained "</parameter></function>", the end of a tool '
+        "call: write that XML escaped or in parts"
+    ),
+    OTHER_FORMAT: "a call in another format was not run: use the native format",
+}
 
 
 def _dropped_tool_calls_notice(
@@ -8579,9 +8607,14 @@ def _dropped_tool_calls_notice(
     if names := ", ".join(declared):
         how = f", with only these parameters: {names}"
     one = count == 1
-    return (
+    head = (
         f"[{'At least ' if at_least else ''}{count} tool call{'' if one else 's'} "
-        f"in this reply {'was' if one else 'were'} not run: {why}. "
+        f"in this reply {'was' if one else 'were'} not run: "
+    )
+    if advice := _DROPPED_TOOL_CALL_ADVICE.get(str(reason)):
+        return f"{head}{advice}.]"
+    return (
+        f"{head}{why}. "
         f"Send {'it' if one and not at_least else 'them'} again{how}.]"
     )
 
@@ -9122,6 +9155,15 @@ def _native_call_converter(tools: list[dict[str, Any]] | None) -> Any:
                 _tool_schema_for_name(specs, tool_name=canonical),
             )
         try:
+            dump_tool_arguments(arguments)
+        except (ValueError, RecursionError):
+            # Too deep to write again: the text of the model stays.
+            if isinstance(raw, dict):
+                raise TwoReadings(
+                    UNREADABLE, f"tool '{canonical}' has a value that is too deep"
+                ) from None
+            arguments = dict(raw)
+        try:
             _validate_tool_arguments_for_schema(
                 tool_name=canonical,
                 arguments=arguments,
@@ -9145,6 +9187,7 @@ def _model_ended_turn(generated: dict[str, Any]) -> bool:
         str(generated.get("finish_reason") or "") == "stop"
         and not stats.get("stop_sequence_hit")
         and stats.get("finish_stop_origin") != "repetition_stop"
+        and not stats.get("repetition_stop_triggered")
     )
 
 
@@ -11195,7 +11238,7 @@ def _json_object_value(value: Any, *, context: str) -> dict[str, Any]:
         else:
             try:
                 parsed = json.loads(text)
-            except json.JSONDecodeError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise _tool_protocol_error(
                     f"{context} arguments are not valid JSON"
                 ) from exc
@@ -11207,8 +11250,7 @@ def _json_object_value(value: Any, *, context: str) -> dict[str, Any]:
 
 
 def _json_object_string(value: Any, *, context: str) -> str:
-    parsed = _json_object_value(value, context=context)
-    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+    return dump_tool_arguments(_json_object_value(value, context=context))
 
 
 def _schema_type_names(schema: Any) -> set[str]:
@@ -11317,7 +11359,7 @@ def _decode_tool_parameter_value(value: str, schema: Any | None = None) -> Any:
             return inner
         try:
             return json.loads(inner)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return inner
     if not exact:
         text = html.unescape(text)
@@ -11325,13 +11367,13 @@ def _decode_tool_parameter_value(value: str, schema: Any | None = None) -> Any:
             return text
         try:
             return json.loads(text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return text
     if string_only:
         return _decode_escaped_tool_text(value)
     try:
         return json.loads(_decode_escaped_tool_text(text))
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return _decode_escaped_tool_text(value)
 
 
@@ -12060,8 +12102,17 @@ def _stream_tool_call_deltas(
             }
 
 
+def _lower_same_length(text: str) -> str:
+    """``text.lower()``, but an index in it is right in ``text`` too: one
+    letter (U+0130) has two characters in lower case."""
+    lower = text.lower()
+    if len(lower) == len(text):
+        return lower
+    return "".join(low if len(low := char.lower()) == 1 else char for char in text)
+
+
 def _find_casefold(haystack: str, needle: str, start: int = 0) -> int:
-    return haystack.lower().find(needle.lower(), start)
+    return _lower_same_length(haystack).find(needle.lower(), start)
 
 
 def _tool_delta(
@@ -12731,11 +12782,13 @@ class _HeldCallTracker:
         self._known = False
         self._open = False
         self._json = False
+        self._closed = False
         self._tail = ""
 
     @property
     def argument_in_progress(self) -> bool:
-        return self._known and (self._open or self._json)
+        """True also behind the last closed call: that text is no runaway call."""
+        return self._closed or (self._known and (self._open or self._json))
 
     def feed(self, text: str) -> None:
         scan = self._tail + text
@@ -12748,6 +12801,9 @@ class _HeldCallTracker:
         opened, closed = lower.rfind("<parameter="), lower.rfind("</parameter>")
         if opened != closed:
             self._open = opened > closed
+        opened, closed = lower.rfind("<tool_call"), lower.rfind("</tool_call>")
+        if opened != closed:
+            self._closed = closed > opened
         self._tail = scan[-160:]
 
 
@@ -12771,9 +12827,9 @@ class _ToolAwareContentStreamTranslator:
         # The text from the first "<tool_call>" on, held until the turn ends:
         # only the full turn shows whether a value was cut.
         self._held: list[str] = []
-        self._held_chars = 0
         self._sent_text = False
         self._single_call = bool(single_call)
+        self._one_call_per_turn = bool(single_call)
         self._first_close_seen = False
         self._scan_tail = ""
         self._tracker = _HeldCallTracker(_tool_names(tools))
@@ -12956,13 +13012,11 @@ class _ToolAwareContentStreamTranslator:
             self._pending = self._pending[idx:]
             if self._START_MARKER.startswith(self._pending.lower()):
                 return deltas
-            if self._pending[: len("<tool_call>")].lower() == "<tool_call>":
-                held, self._pending = self._pending, ""
-                self._mode = "held"
-                return deltas + self._hold(held)
-            self._mode = "tool"
-            deltas.extend(self._tool_deltas_if_complete(final=False))
-            return deltas
+            # A call in an other format waits too: with a native call behind
+            # it, only the strict reader decides.
+            held, self._pending = self._pending, ""
+            self._mode = "held"
+            return deltas + self._hold(held)
 
         # No complete marker found in the pending buffer. We may still have a
         # partial marker on the tail (e.g. pending ends with `<tool_ca`) that
@@ -12996,9 +13050,6 @@ class _ToolAwareContentStreamTranslator:
         return self._content_delta(pre)
 
     _JSON_OPENER_RE = re.compile(r"<tool_call>\s*\{", re.IGNORECASE)
-    _OTHER_ENVELOPE_RE = re.compile(
-        r"<tool_call>\s*(?:[A-Za-z_][\w.-]*\s*<arg_key>|<invoke\s)", re.IGNORECASE
-    )
 
     def _hold(self, text: str) -> list[dict[str, Any]]:
         """Keep a piece of the native turn; follow where it stands."""
@@ -13006,14 +13057,6 @@ class _ToolAwareContentStreamTranslator:
         self._tracker.feed(text)
         lower = (self._scan_tail + text).lower()
         self._scan_tail = lower[-160:]
-        self._held_chars += len(text)
-        if self._held_chars < 512:
-            head = "".join(self._held)
-            if self._OTHER_ENVELOPE_RE.match(head):
-                self._held = []
-                self._pending = head
-                self._mode = "tool"
-                return self._tool_deltas_if_complete(final=False)
         if self._single_call and (
             self._first_close_seen or self._CLOSE_MARKER in lower
         ):
@@ -13040,7 +13083,11 @@ class _ToolAwareContentStreamTranslator:
             if len(lines) < 3 and len(behind) < 512:
                 return []
         first = native_turn_text(text[:close])
-        turn = first and read_native_turn(first, _native_call_converter(self._tools))
+        turn = first and read_native_turn(
+            first,
+            _native_call_converter(self._tools),
+            names=_tool_names(self._tools),
+        )
         if not turn or not turn.calls or turn.lost or turn.mismatch:
             self._single_call = False
             return []
@@ -13054,20 +13101,32 @@ class _ToolAwareContentStreamTranslator:
         text = _strip_generated_chat_template_sentinels("".join(self._held))
         self._held = []
         native = native_turn_text(text)
+        deltas: list[dict[str, Any]] = []
         if native is None:
             # An other dialect, or prose about the tag.
             self._pending = text
             self._mode = "tool"
-            return [
+            deltas = [
                 *self._tool_deltas_if_complete(final=False),
                 *self._finish_other(),
             ]
+            if self._one_call_per_turn and self.tool_calls:
+                del self.tool_calls[1:]
+                deltas = [
+                    delta
+                    for delta in deltas
+                    if all(c.get("index") == 0 for c in delta.get("tool_calls") or [])
+                ]
+            return deltas
         turn = read_native_turn(
             native,
             _native_call_converter(self._tools),
             model_ended=model_ended,
             repair_unclosed=self._repair_unclosed_complete and final_parse_follows,
+            names=_tool_names(self._tools),
         )
+        if self._one_call_per_turn:
+            del turn.calls[1:]
         self._mode = "done"
         self._suppress_remaining_tool_text = True
         self._suppressed_tool_markup = True
@@ -13080,7 +13139,6 @@ class _ToolAwareContentStreamTranslator:
         self.dropped_at_least = turn.at_least
         self.dropped_reason = turn.reason
         self.dropped_declared = turn.declared
-        deltas: list[dict[str, Any]] = []
         # Text behind the last call of a tool turn does not stream, as before.
         after = "" if turn.calls else turn.after
         for part in (turn.before.strip(), after.strip()):
@@ -13117,7 +13175,7 @@ class _ToolAwareContentStreamTranslator:
     def _find_tool_start(self, text: str) -> int:
         candidates: list[int] = []
         # One lowered copy per scan, shared by every marker family below.
-        lowered = text.lower()
+        lowered = _lower_same_length(text)
         idx = lowered.find(self._START_MARKER)
         if idx >= 0:
             candidates.append(idx)
@@ -13172,7 +13230,7 @@ class _ToolAwareContentStreamTranslator:
         return "".join(out)
 
     def _could_grow_into_marker(self, text: str) -> bool:
-        lowered = text.lower()
+        lowered = _lower_same_length(text)
         if self._START_MARKER.startswith(lowered):
             return True
         if any(prefix.lower().startswith(lowered) for prefix in _BRACKET_TOOL_PREFIXES):
@@ -13224,7 +13282,7 @@ class _ToolAwareContentStreamTranslator:
             candidate = text[last_lt:]
             if self._could_be_partial_namespaced_open(candidate):
                 keep = max(keep, len(candidate))
-        lowered = text.lower()
+        lowered = _lower_same_length(text)
         bracket_idx = -1
         for prefix in _BRACKET_TOOL_PREFIXES:
             idx = lowered.rfind(prefix.lower())
@@ -16395,15 +16453,7 @@ def _committed_assistant_turns(
     return turns
 
 
-_COMMITTED_TOOL_CALL_BLOCK_RE = re.compile(
-    r"<tool_call>\s*(.*?)\s*(?:</tool_call>|\Z)",
-    re.DOTALL,
-)
-_COMMITTED_FUNCTION_NAME_RE = re.compile(r"<function=([^>\s]+)\s*>")
-_COMMITTED_PARAMETER_RE = re.compile(
-    r"<parameter=([^>\s]+)\s*>\n?(.*?)\n?</parameter>",
-    re.DOTALL,
-)
+_COMMITTED_TOOL_CALL_OPEN_RE = re.compile(r"<tool_call>", re.IGNORECASE)
 
 
 def _committed_turn_tool_calls(tool_markup: str) -> list[dict[str, Any]] | None:
@@ -16420,37 +16470,16 @@ def _committed_turn_tool_calls(tool_markup: str) -> list[dict[str, Any]] | None:
         return []
     if "<tool_call" not in tool_markup:
         return []
+    # The reader of the live reply: the saved call is then the sent call.
     calls: list[dict[str, Any]] = []
-    matched_any = False
-    for match in _COMMITTED_TOOL_CALL_BLOCK_RE.finditer(tool_markup):
-        matched_any = True
-        body = match.group(1).strip()
-        if not body:
+    position = 0
+    while opener := _COMMITTED_TOOL_CALL_OPEN_RE.search(tool_markup, position):
+        block = read_native_block(tool_markup, opener.start())
+        if not hasattr(block, "raw"):
             return None
-        call: dict[str, Any] | None = None
-        if body.startswith("{"):
-            try:
-                parsed = json.loads(body)
-            except Exception:
-                return None
-            if not isinstance(parsed, dict):
-                return None
-            call = parsed
-        elif "<function=" in body:
-            name_match = _COMMITTED_FUNCTION_NAME_RE.search(body)
-            if name_match is None:
-                return None
-            params = {
-                key: value
-                for key, value in _COMMITTED_PARAMETER_RE.findall(body)
-            }
-            call = {"name": name_match.group(1), "arguments": params}
-        else:
-            return None
-        calls.append(call)
-    if not matched_any:
-        return None
-    return calls
+        calls.append({"name": block.name, "arguments": dict(block.raw)})
+        position = block.end
+    return calls or None
 
 
 def _committed_turn_tool_keys(tool_markup: str) -> list[tuple[str, str, str]] | None:
@@ -37056,10 +37085,13 @@ class _ThinkingContentStreamSplitter:
         # shows whether it is a call. ``_hold_from`` is the scan position.
         self._held_parts: list[str] | None = None
         self._held_tail = ""
+        self._held_quoted = False
         self._hold_from = 0
         # After a block that no reading can close, the rest of this thinking
         # can be the inside of a value.
         self._thinking_calls_are_text = False
+        # An example of a call stands in this thinking.
+        self._thinking_has_example = False
         # "</think>" ended the thinking, not a call: a block that stayed in
         # front of it was a draft.
         self.thinking_closed = False
@@ -37114,7 +37146,10 @@ class _ThinkingContentStreamSplitter:
             self._held_parts.append(text)
             self._held_tracker.feed(text)
             scan = self._held_tail + text.lower()
-            if self._TOOL_CALL_CLOSE_MARKER not in scan:
+            if self._TOOL_CALL_CLOSE_MARKER not in scan and not (
+                # The end of a fence can show that the block is an example.
+                self._held_quoted and "`" in scan
+            ):
                 self._held_tail = scan[-len(self._TOOL_CALL_CLOSE_MARKER) + 1 :]
                 return []
             text = ""
@@ -37151,7 +37186,7 @@ class _ThinkingContentStreamSplitter:
         because an opener at the end is not complete."""
         if self._no_tools_declared or self._tool_markup_is_content:
             return False
-        lower = self._pending.lower()
+        lower = _lower_same_length(self._pending)
         begin = lower.find(self._TOOL_CALL_MARKER)
         if begin < 0:
             return False
@@ -37186,6 +37221,62 @@ class _ThinkingContentStreamSplitter:
 
     _THINK_CLOSE_AHEAD_RE = re.compile(r"\s*</think\s*>\s*", re.IGNORECASE)
 
+    _TOOL_RESPONSE_MARKER = "<tool_response"
+
+    def _can_hold_think_close(
+        self, text: str, start: int, think: int, close: int
+    ) -> bool:
+        """True when the block at ``start``, which is not clean, is a call of a
+        declared tool with a value that begins in front of its first closing
+        tag or "</think>"."""
+        ends = [index for index in (think, close) if index >= 0]
+        if not native_value_begins(text, start, min(ends, default=len(text))):
+            return False
+        name = native_block_tool_name(text, start)
+        if name is None:
+            # The name of a JSON call can stand behind its arguments.
+            return NATIVE_OPENER_RE.match(text, start).group().endswith("{")
+        return self._tool_names is None or (
+            _canonical_tool_name_among(name, self._tool_names) is not None
+        )
+
+    def _quoted_block_verdict(self, *, final: bool) -> tuple[str, int]:
+        """Judge a native block at the head of ``_pending`` that is no call,
+        because it stands in a fence or in a quote: ("call" | "text" | "hold",
+        the end of the judged text, or 0 for only its opener).
+
+        A "</think>" in its value does not end the thinking."""
+        text = self._pending
+        think = _find_casefold(text, THINK_CLOSE)
+        close = _find_casefold(text, self._TOOL_CALL_CLOSE_MARKER)
+        end, _settled = native_block_end(text, 0)
+        if end is not None:
+            return "text", end
+        if not self._can_hold_think_close(text, 0, think, close):
+            decided = final or think >= 0 or close >= 0
+            return ("text" if decided else "hold"), 0
+        # The end of the fence or of the quote also ends the example.
+        stop = think if think >= 0 else len(text)
+        quote_end = (
+            text.find("\n```", 0, stop)
+            if self._think_fence_open
+            else text.split("\n", 1)[0].find("`", 0, stop)
+        )
+        if quote_end >= 0:
+            return "text", 0
+        if think < 0 and final:
+            return "text", 0
+        return ("call" if final else "hold"), len(text)
+
+    def _hold_native_block(self, *, quoted: bool) -> None:
+        self._held_parts = [self._pending]
+        self._held_quoted = quoted
+        self._held_tracker = _HeldCallTracker(self._tool_names or ())
+        self._held_tracker.feed(self._pending)
+        self._held_tail = _lower_same_length(self._pending)[
+            -len(self._TOOL_CALL_CLOSE_MARKER) + 1 :
+        ]
+
     def _thinking_block_verdict(self, *, final: bool) -> tuple[str, int]:
         """Judge the native block at the head of ``_pending`` by the text
         behind it: ("call" | "text" | "hold", the end of the judged text).
@@ -37197,19 +37288,24 @@ class _ThinkingContentStreamSplitter:
         end = self._hold_from
         while True:
             opener = NATIVE_OPENER_RE.search(text, end)
-            block_end, settled = native_block_end(text, opener.start())
+            begin = opener.start()
+            block_end, settled = native_block_end(text, begin)
             clean = block_end is not None
             if block_end is None:
-                close = _find_casefold(text, self._TOOL_CALL_CLOSE_MARKER, end)
-                think = _find_casefold(text, THINK_CLOSE, end)
-                if final and (close < 0 or 0 <= think < close):
-                    # The strict reader reports a call that was cut off. An
-                    # answer behind the thinking is no part of it.
-                    if think < 0 or not text[think + len(THINK_CLOSE) :].strip():
-                        return "call", len(text)
-                    self._thinking_calls_are_text = True
-                    return "text", think
-                if close < 0 or not (settled or final):
+                close = _find_casefold(text, self._TOOL_CALL_CLOSE_MARKER, begin)
+                think = _find_casefold(text, THINK_CLOSE, begin)
+                if self._can_hold_think_close(text, begin, think, close):
+                    # "</think>" can stand in a value of this call: only the
+                    # strict reader judges the text, and it reports the loss.
+                    return ("call" if final else "hold"), len(text)
+                if 0 <= think and (close < 0 or think < close):
+                    if text[think + len(THINK_CLOSE) :].strip():
+                        self._thinking_calls_are_text = True
+                        return "text", think
+                    return ("call" if final else "hold"), len(text)
+                if close < 0:
+                    return ("call" if final else "hold"), len(text)
+                if not (settled or final):
                     return "hold", len(text)
                 block_end = close + len(self._TOOL_CALL_CLOSE_MARKER)
             end = block_end
@@ -37220,8 +37316,12 @@ class _ThinkingContentStreamSplitter:
                 behind = _strip_generated_chat_template_sentinels(
                     text[closed.end() :]
                 ).strip()
+                if behind.lower().startswith(self._TOOL_RESPONSE_MARKER):
+                    return "call", end
                 if final:
                     return ("text" if behind else "call"), end
+                if self._TOOL_RESPONSE_MARKER.startswith(behind.lower()):
+                    return "wait", end
                 if any(
                     marker.lower().startswith(behind.lower())
                     for marker in CHAT_TEMPLATE_SENTINEL_MARKERS
@@ -37232,11 +37332,16 @@ class _ThinkingContentStreamSplitter:
             if NATIVE_OPENER_RE.match(rest):
                 self._hold_from = end
                 continue
+            if rest.startswith(self._TOOL_RESPONSE_MARKER):
+                # The model wrote the answer of the tool itself: the block was
+                # a call, not an example.
+                return "call", end
             partial = self._PARTIAL_NATIVE_OPENER_RE.match(rest)
             if (
                 not rest
                 or THINK_CLOSE.startswith(rest.rstrip())
                 or self._TOOL_CALL_MARKER.startswith(rest)
+                or self._TOOL_RESPONSE_MARKER.startswith(rest)
                 or (partial and "function".startswith(partial.group(1) or ""))
             ):
                 # Only more text, or the end of the turn, decides this.
@@ -37260,7 +37365,7 @@ class _ThinkingContentStreamSplitter:
         still begin one.
         """
         tail = self._tool_scan_tail
-        scan = tail + text.lower()
+        scan = tail + _lower_same_length(text)
         started_inside = self._trim_inside_tool_call
         inside = started_inside
         close_end = -1
@@ -37608,7 +37713,7 @@ class _ThinkingContentStreamSplitter:
 
     @classmethod
     def _thinking_exit_opener_index(cls, text: str) -> int:
-        text_lower = text.lower()
+        text_lower = _lower_same_length(text)
         indexes = [
             index
             for marker in cls._THINKING_EXIT_OPENERS
@@ -37618,7 +37723,7 @@ class _ThinkingContentStreamSplitter:
 
     @classmethod
     def _thinking_exit_opener_has_partial_prefix(cls, text: str) -> bool:
-        text_lower = text.lower()
+        text_lower = _lower_same_length(text)
         return any(
             marker.startswith(text_lower) for marker in cls._THINKING_EXIT_OPENERS
         )
@@ -37644,7 +37749,7 @@ class _ThinkingContentStreamSplitter:
         if self._think_fence_open or self._thinking_calls_are_text:
             return "text"
         pending = self._pending
-        lower = pending.lower()
+        lower = _lower_same_length(pending)
         undecided = "text" if final else "hold"
         if self._think_line_has_text:
             return self._midline_call_verdict(pending, lower, undecided)
@@ -37734,7 +37839,7 @@ class _ThinkingContentStreamSplitter:
 
     @classmethod
     def _tool_control_marker_index(cls, text: str) -> int:
-        text_lower = text.lower()
+        text_lower = _lower_same_length(text)
         indexes = [
             index
             for marker in cls._TOOL_CONTROL_MARKERS
@@ -37744,14 +37849,14 @@ class _ThinkingContentStreamSplitter:
 
     @classmethod
     def _tool_control_marker_has_partial_prefix(cls, text: str) -> bool:
-        text_lower = text.lower()
+        text_lower = _lower_same_length(text)
         return any(
             marker.startswith(text_lower) for marker in cls._TOOL_CONTROL_MARKERS
         )
 
     @staticmethod
     def _reasoning_control_marker_has_partial_prefix(text: str) -> bool:
-        text_lower = text.lower()
+        text_lower = _lower_same_length(text)
         if not text_lower.startswith("<"):
             return False
         markers: list[str] = []
@@ -37762,7 +37867,7 @@ class _ThinkingContentStreamSplitter:
 
     @staticmethod
     def _partial_marker_tail_len(text: str, markers: Iterable[str]) -> int:
-        text_lower = text.lower()
+        text_lower = _lower_same_length(text)
         keep = 0
         for marker in markers:
             marker_lower = marker.lower()
@@ -37850,7 +37955,7 @@ class _ThinkingContentStreamSplitter:
     def _drain_disabled(self, *, final: bool) -> list[tuple[str, str]]:
         chunks: list[tuple[str, str]] = []
         while self._pending:
-            pending_lower = self._pending.lower()
+            pending_lower = _lower_same_length(self._pending)
             if not final and any(
                 marker.lower().startswith(pending_lower)
                 for marker in CHAT_TEMPLATE_SENTINEL_MARKERS
@@ -38011,7 +38116,7 @@ class _ThinkingContentStreamSplitter:
             STREAM_TAG_HOLDBACK,
         )
         while self._pending:
-            pending_lower = self._pending.lower()
+            pending_lower = _lower_same_length(self._pending)
             if not final and any(
                 marker.lower().startswith(pending_lower)
                 for marker in CHAT_TEMPLATE_SENTINEL_MARKERS
@@ -38024,7 +38129,7 @@ class _ThinkingContentStreamSplitter:
                     break
                 continue
             if self._inside_thinking:
-                pending_lower = self._pending.lower()
+                pending_lower = _lower_same_length(self._pending)
                 close_match = QWEN_STYLE_REASONING_CLOSE_RE.search(self._pending)
                 close_index = -1 if close_match is None else close_match.start()
                 opener_index = self._thinking_exit_opener_index(self._pending)
@@ -38051,6 +38156,37 @@ class _ThinkingContentStreamSplitter:
                         # Consume the opener so the scan moves past it. The
                         # function tag behind it is part of the same quote.
                         native = NATIVE_OPENER_RE.match(self._pending)
+                        if (
+                            native is None
+                            and not final
+                            and not self._no_tools_declared
+                            and (
+                                partial := self._PARTIAL_NATIVE_OPENER_RE.match(
+                                    pending_lower
+                                )
+                            )
+                            and "function".startswith(partial.group(1) or "")
+                        ):
+                            break
+                        if native and not self._no_tools_declared:
+                            quoted, end = self._quoted_block_verdict(final=final)
+                            if quoted == "hold":
+                                self._hold_native_block(quoted=True)
+                                break
+                            if quoted == "call":
+                                self._inside_thinking = False
+                                self._tool_call_interrupted_thinking = True
+                                self._open_native_turn(chunks, self._pending)
+                                break
+                            if end:
+                                # A fence in the value is not one of the thinking.
+                                fence_open = self._think_fence_open
+                                self._emit_thinking_text(
+                                    chunks, self._pending[:end]
+                                )
+                                self._think_fence_open = fence_open
+                                self._pending = self._pending[end:]
+                                continue
                         opener = (
                             native.group()
                             if native
@@ -38068,18 +38204,22 @@ class _ThinkingContentStreamSplitter:
                     if NATIVE_OPENER_RE.match(self._pending):
                         block_verdict, end = self._thinking_block_verdict(final=final)
                         if block_verdict == "hold":
-                            self._held_parts = [self._pending]
-                            self._held_tracker = _HeldCallTracker(
-                                self._tool_names or ()
-                            )
-                            self._held_tracker.feed(self._pending)
-                            self._held_tail = pending_lower[
-                                -len(self._TOOL_CALL_CLOSE_MARKER) + 1 :
-                            ]
+                            self._hold_native_block(quoted=False)
                         if block_verdict in {"hold", "wait"}:
                             break
                         self._hold_from = 0
+                        if block_verdict == "call" and self._thinking_has_example:
+                            name = native_block_tool_name(self._pending, 0)
+                            if name and self._tool_names and (
+                                _canonical_tool_name_among(name, self._tool_names)
+                                is None
+                            ):
+                                # An invented name behind an example, or behind
+                                # a value that looks like one, is no call.
+                                block_verdict = "text"
+                                end = native_block_end(self._pending, 0)[0] or end
                         if block_verdict == "text":
+                            self._thinking_has_example = True
                             self._emit_thinking_text(chunks, self._pending[:end])
                             self._pending = self._pending[end:]
                             continue
@@ -38174,7 +38314,7 @@ class _ThinkingContentStreamSplitter:
                 self._pending = self._pending[close_match.end() :]
                 continue
             if open_match is None:
-                pending_lower = self._pending.lower()
+                pending_lower = _lower_same_length(self._pending)
                 tool_close_index = pending_lower.find(self._TOOL_CALL_CLOSE_MARKER)
                 tool_passthrough = (
                     self._inside_tool_call or self._TOOL_CALL_MARKER in pending_lower
@@ -38418,6 +38558,7 @@ def _nonstream_chat_message_parts(
     footer_allowed: bool | None = None,
     recover_unclosed_reasoning: bool = False,
     suppress_stats_footer: bool = False,
+    tools: Any = None,
 ) -> tuple[str, str]:
     raw_text = _strip_generated_chat_template_sentinels(
         str(generated.get("text") or "")
@@ -38464,6 +38605,13 @@ def _nonstream_chat_message_parts(
                 raw_text,
                 thinking_enabled=True,
             )
+            if tools and NATIVE_OPENER_RE.search(reasoning_text):
+                # A "</think>" in a value of an example is not the end.
+                parts = _split_turn_for_tools(
+                    state, raw_text, thinking_enabled=True, tools=tools
+                )
+                if parts[2]:
+                    reasoning_text, display_text = parts[0].strip(), parts[1].strip()
         elif not thinking_enabled:
             reasoning_text = ""
             display_text = strip_qwen_style_reasoning_from_content(raw_text)
@@ -46246,6 +46394,15 @@ def create_app(state: ServerState) -> FastAPI:
                                 if extraction is not None
                                 else None
                             )
+                            if (
+                                single_tool_call_stream
+                                and assistant_tool_calls
+                                and len(assistant_tool_calls) > 1
+                            ):
+                                assistant_tool_calls = assistant_tool_calls[:1]
+                                generated.setdefault("stats", {})[
+                                    "tool_calls_truncated_parallel_disabled"
+                                ] = True
                             if deferred_orphan_stream_remainders:
                                 deferred_remainders = list(
                                     deferred_orphan_stream_remainders
@@ -47552,6 +47709,7 @@ def create_app(state: ServerState) -> FastAPI:
                         )
                     ),
                     suppress_stats_footer=request.suppress_stats_footer,
+                    tools=tool_specs if tools_active else None,
                 )
                 if extraction is None:
                     # No tools were declared on this request, so any tool-call
