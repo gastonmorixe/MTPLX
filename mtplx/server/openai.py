@@ -38051,6 +38051,10 @@ class _ThinkingContentStreamSplitter:
         if self._think_line_has_text:
             return self._midline_call_verdict(pending, lower, undecided)
         if lower.startswith("<function="):
+            if self._thinking_has_example:
+                # A whole call stands in front of this bare tag. To end the
+                # thinking here would hide that call with no report.
+                return "text"
             return self._function_opener_verdict(pending, undecided)
         rest = pending[len("<tool_call") :]
         if not rest:

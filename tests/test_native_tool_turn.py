@@ -2251,3 +2251,22 @@ def test_loose_closing_tags_behind_a_draft(monkeypatch):
         for reply in _run_all(monkeypatch, f"Plan.\n{real}{tail}", thinking=True):
             assert not [call for call in reply.calls if call[0] != "read"]
             assert _reported(reply)
+
+
+def test_a_bare_function_tag_behind_a_call_in_the_open_thinking(monkeypatch):
+    """The bare tag of a tool ended the thinking, so the rest was an answer and
+    the call in front of it was a draft: lost with no report."""
+    for behind in ("<function=read> is the tool.", "<function=read>"):
+        for request in ({}, {"parallel_tool_calls": False}):
+            for reply in _run_all(
+                monkeypatch, f"I run it.\n{BASH}\n{behind}", thinking=True, **request
+            ):
+                assert reply.calls == []
+                assert _lost(reply) == (1, True, "left_in_reasoning")
+                assert reply.content.startswith("[At least 1 tool call in this reply")
+                assert behind in reply.reasoning
+    # "</think>" makes the call a draft of the one in the answer: no report.
+    text = f"I run it.\n{BASH}\n<function=read> is it.</think>{GOOD}"
+    for reply in _run_all(monkeypatch, text, thinking=True):
+        assert reply.calls == [READ]
+        assert _lost(reply) == (None, None, None)
