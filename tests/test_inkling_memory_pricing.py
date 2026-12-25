@@ -74,6 +74,10 @@ def test_unset_the_read_width_is_2048_rows_on_a_mac_with_the_headroom_and_512_wi
     monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
     rt = object.__new__(InklingRuntime)
     monkeypatch.setattr(PR, "_headroom", {"bytes": 64 * 1024**3})
+    # The route depends on the GPU and, on M1 to M4, on a proof recorded at load: named here, not read from this Mac.
+    monkeypatch.setattr(PR, "flash_attention_on", lambda prompt_tokens=None: False)
+    assert rt.prompt_chunk_rows(30_000) == 512                  # the stock attention's fence (WIDE_PROMPT_TOKENS)
+    monkeypatch.setattr(PR, "flash_attention_on", lambda prompt_tokens=None: True)
     assert rt.prompt_chunk_rows(30_000) == 2048
     assert prefill_forward_widths(rt, 30_000, None) == [2048]   # the admission prices the width the read takes
     monkeypatch.setattr(PR, "_headroom", {"bytes": PR.WIDE_HEADROOM_BYTES - 1})

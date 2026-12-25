@@ -346,6 +346,29 @@ def test_growth_peak_memory_stays_inside_the_admitted_transient(old_leaves, monk
 # -- the forward paths ------------------------------------------------------
 
 
+READ_ROWS = 128  # the largest capacity a toy run reaches
+
+
+def _masked_readout(queries, k_buf, v_buf, mask):
+    """The toys' attention readout, at one matmul shape for every capacity.
+
+    MLX picks its GPU matmul kernel from the operand shapes, so the same rows
+    in a 48-row and a 128-row buffer can round differently (they do on an M1
+    Ultra). The runs compared here differ in capacity, so the buffers are
+    zero-padded to READ_ROWS and only the stored rows can move the logits.
+    The width check keeps a mask narrower than the buffers a loud failure.
+    """
+
+    capacity = int(k_buf.shape[2])
+    assert int(mask.shape[-1]) == capacity <= READ_ROWS
+    tail = READ_ROWS - capacity
+    rows = [(0, 0), (0, 0), (0, tail), (0, 0)]
+    k_buf = mx.pad(k_buf.astype(mx.float32), rows)
+    v_buf = mx.pad(v_buf.astype(mx.float32), rows)
+    mask = mx.pad(mask, [(0, 0)] * (mask.ndim - 1) + [(0, tail)])
+    return ((queries @ mx.swapaxes(k_buf, 2, 3)) * mask) @ v_buf
+
+
 class TwoHeadPagedRuntime:
     """A GDN-like layer plus a TWO-KV-head attention layer over paged KV.
 
@@ -436,8 +459,7 @@ class TwoHeadPagedRuntime:
             offset = attn_entry.offset  # the stock cache's int, after the write
             limit = offset - S + 1 + mx.arange(S)
             mask = (mx.arange(capacity)[None, :] < limit[:, None]).astype(mx.float32)
-        scores = heads(self.w_qp) @ mx.swapaxes(k_buf, 2, 3).astype(mx.float32)
-        attn = (scores * mask) @ v_buf.astype(mx.float32)  # (B, H, S, HEAD_DIM)
+        attn = _masked_readout(heads(self.w_qp), k_buf, v_buf, mask)  # (B, H, S, HEAD_DIM)
         h = h + attn.transpose(0, 2, 1, 3).reshape(B, S, -1) @ self.w_ao
         captures = {
             0: {
@@ -536,8 +558,7 @@ class ThreeLayerPagedRuntime(TwoHeadPagedRuntime):
                 offset = attn_entry.offset
                 limit = offset - S + 1 + mx.arange(S)
                 mask = (mx.arange(capacity)[None, :] < limit[:, None]).astype(mx.float32)
-            scores = heads(w_q) @ mx.swapaxes(k_buf, 2, 3).astype(mx.float32)
-            attn = (scores * mask) @ v_buf.astype(mx.float32)
+            attn = _masked_readout(heads(w_q), k_buf, v_buf, mask)
             h = h + attn.transpose(0, 2, 1, 3).reshape(B, S, -1) @ self.w_ao
         captures = {
             0: {
