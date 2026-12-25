@@ -68,6 +68,8 @@ def test_kernel_matches_dequant_reference(module):
 
 
 def test_module_path_stays_quantization_close_to_bf16(module, monkeypatch):
+    # The R09 read is on by default on an M1 or M2 and comes before v3.
+    monkeypatch.setenv("MTPLX_R09_HC", "0")
     monkeypatch.setenv("MTPLX_FUSED_HC_V3", "1")
     x = (mx.random.normal((1, 1, 10240)) * 0.5).astype(mx.bfloat16)
     mixed_v3, hyper_v3, inject_v3 = module(x)
