@@ -275,6 +275,7 @@ from mtplx.server.omlx_bridge.native_turn import (
     ends_a_call as native_ends_a_call,
     has_orphan_closer as native_has_orphan_closer,
     native_block_end,
+    no_open_value as native_no_open_value,
     other_call_start as native_other_call_start,
     read_block as read_native_block,
     read_native_turn,
@@ -8670,6 +8671,23 @@ def _record_calls_left_in_reasoning(
     )
 
 
+_CHAT_MARKERS_REMOVED_NOTICE = (
+    "[A tool call in this reply was sent, but the chat markers im_start or im_end "
+    "in its values were removed: check the result, and write them in parts.]"
+)
+
+
+def _chat_markers_in_calls(generated: dict[str, Any]) -> bool:
+    """True when a native call of the reply holds a chat marker. The server
+    removes these markers, also from a value."""
+    text = str(generated.get("text") or "")
+    opener = NATIVE_OPENER_RE.search(text)
+    if opener is None:
+        return False
+    end = text.lower().rfind("</tool_call>")
+    return CHAT_TEMPLATE_SENTINEL_RE.search(text, opener.start(), max(end, 0)) is not None
+
+
 def _append_unexecuted_tool_notice(text: str, notice: str) -> str:
     """Append the notice as a trailing paragraph; idempotent per turn."""
     base = (text or "").rstrip()
@@ -9132,6 +9150,18 @@ def _tool_fed_retry_is_parsed_call(
     )
 
 
+_JSON_TYPES_WITHOUT_TEXT = {"object", "array", "integer", "number", "boolean", "null"}
+
+
+def _union_permits(schema: Any, name: str) -> bool:
+    """True when an anyOf or oneOf of ``schema`` has the type ``name``."""
+    return isinstance(schema, dict) and any(
+        name in _schema_type_names(item)
+        for key in ("anyOf", "oneOf")
+        for item in (schema.get(key) if isinstance(schema.get(key), list) else ())
+    )
+
+
 def _matches_schema_type(value: Any, schema: Any) -> bool:
     """False when ``value`` has a wrong type and the type cannot be text.
 
@@ -9142,8 +9172,8 @@ def _matches_schema_type(value: Any, schema: Any) -> bool:
         if isinstance(schema.get(key), list) and schema[key]:
             return any(_matches_schema_type(value, item) for item in schema[key])
     types = _schema_type_names(schema)
-    if not types or "string" in types:
-        return True
+    if not types or not types <= _JSON_TYPES_WITHOUT_TEXT:
+        return True  # Text, or a type name that JSON schema does not have.
     if value is None:
         return True
     if isinstance(value, float):
@@ -9172,15 +9202,14 @@ def _value_for_schema_type(value: str, schema: Any) -> Any:
         readings.append(text.lower() == "true")
     elif text.lower() in {"null", "none"}:
         readings.append(None)
-    elif re.fullmatch(r"[+-]?\d{1,4000}", text):
+    elif re.fullmatch(r"[+-]?\d+(?:_\d+)*", text) and len(text) < 4000:
         readings.append(int(text))
     elif re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", text):
         readings.append(float(text))
-    elif text[:1] in {"[", "{"}:
+    elif text[:1] in {"[", "{", "("}:
         try:
             literal = ast.literal_eval(text)
-            json.dumps(literal, allow_nan=False)
-            readings.append(literal)
+            readings.append(json.loads(json.dumps(literal, allow_nan=False)))
         except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
             pass
     for reading in readings:
@@ -9229,11 +9258,23 @@ def _native_call_converter(tools: list[dict[str, Any]] | None) -> Any:
                 specs, tool_name=canonical, parameter_name=key
             )
             if isinstance(value, str):
+                if (
+                    not isinstance(raw, dict)
+                    and value.strip().lower() in {"null", "none"}
+                    and (
+                        "null" in _schema_type_names(schema)
+                        or _union_permits(schema, "null")
+                    )
+                ):
+                    value = arguments[key] = None
+                    continue
                 value = arguments[key] = _value_for_schema_type(value, schema)
             if not _matches_schema_type(value, schema):
                 # A cut value can also make such a parameter.
                 raise TwoReadings(
-                    WRONG_TYPE, f"tool '{canonical}': '{key}' does not match its type"
+                    WRONG_TYPE,
+                    f"tool_call.{key} must be {_schema_type_label(schema)}, "
+                    f"got {type(value).__name__}",
                 )
         try:
             dump_tool_arguments(arguments)
@@ -10426,6 +10467,16 @@ def _mtplx_tool_result_continuation_hint_text() -> str:
     )
 
 
+def _strip_continuation_markers_outside_calls(text: str) -> str:
+    """The text from the first native call on stays as it is: the filter
+    deletes whole lines, and in a value that is a line of a file."""
+    opener = NATIVE_OPENER_RE.search(text)
+    if opener is None:
+        return _strip_mtplx_internal_continuation_markers(text)
+    before = text[: opener.start()]
+    return _strip_mtplx_internal_continuation_markers(before) + text[opener.start() :]
+
+
 def _strip_mtplx_internal_continuation_markers(text: str) -> str:
     if not text:
         return ""
@@ -11334,15 +11385,34 @@ def _json_object_string(value: Any, *, context: str) -> str:
     return dump_tool_arguments(_json_object_value(value, context=context))
 
 
+_SCHEMA_TYPE_ALIASES = {
+    "str": "string", "text": "string",
+    "int": "integer", "int32": "integer", "int64": "integer", "long": "integer",
+    "float": "number", "double": "number", "decimal": "number",
+    "bool": "boolean",
+    "list": "array", "tuple": "array",
+    "dict": "object", "map": "object",
+    "none": "null",
+}  # fmt: skip
+
+
+def _schema_type_name(name: str) -> str | None:
+    """The JSON schema name of a type, read without case, or None."""
+    lower = name.strip().lower()
+    lower = _SCHEMA_TYPE_ALIASES.get(lower, lower)
+    return lower if lower in {*_JSON_TYPES_WITHOUT_TEXT, "string"} else None
+
+
 def _schema_type_names(schema: Any) -> set[str]:
     if not isinstance(schema, dict):
         return set()
     raw_type = schema.get("type")
-    if isinstance(raw_type, str):
-        return {raw_type}
-    if isinstance(raw_type, list):
-        return {str(item) for item in raw_type if isinstance(item, str)}
-    return set()
+    names = [raw_type] if isinstance(raw_type, str) else raw_type
+    if not isinstance(names, list):
+        return set()
+    types = {_schema_type_name(item) for item in names if isinstance(item, str)}
+    # An unknown name, for example "any", permits each value: as no type.
+    return set() if None in types else types
 
 
 def _tool_parameter_schema(
@@ -11429,7 +11499,9 @@ def _decode_tool_parameter_value(value: str, schema: Any | None = None) -> Any:
     """
     exact = _tool_arguments_exact()
     schema_types = _schema_type_names(schema)
-    string_only = bool(schema_types) and schema_types <= {"string", "null"}
+    string_only = (
+        bool(schema_types) and schema_types <= {"string", "null"}
+    ) or _union_permits(schema, "string")
     text = value.strip()
     if not text:
         return value if exact and (string_only or not schema_types) else ""
@@ -12920,6 +12992,8 @@ class _ToolAwareContentStreamTranslator:
         self.dropped_at_least = False
         self.dropped_reason: str | None = None
         self.dropped_declared: tuple[str, ...] = ()
+        self.dropped_first = 0
+        self.dropped_first_reason: str | None = None
         self._argument_chunk_chars = max(1, int(argument_chunk_chars))
         self._tokenizer = tokenizer
         self._repair_unclosed_complete = bool(repair_unclosed_complete)
@@ -13133,6 +13207,7 @@ class _ToolAwareContentStreamTranslator:
         return self._content_delta(pre)
 
     _JSON_OPENER_RE = re.compile(r"<tool_call>\s*\{", re.IGNORECASE)
+    _TURN_TAG_RE = re.compile(r"</think\s*>|</?tool_response", re.IGNORECASE)
 
     def _hold(self, text: str) -> list[dict[str, Any]]:
         """Keep a piece of the native turn; follow where it stands."""
@@ -13160,7 +13235,8 @@ class _ToolAwareContentStreamTranslator:
         behind = text[close:].lstrip()
         if not behind.lower().startswith("<tool_call>"):
             lines = behind.split("\n", 2)
-            if NATIVE_TOOL_TAG_RE.search("\n".join(lines[:2])):
+            ahead = "\n".join(lines[:2])
+            if NATIVE_TOOL_TAG_RE.search(ahead) or self._TURN_TAG_RE.search(ahead):
                 self._single_call = False
                 return []
             if len(lines) < 3 and len(behind) < 512:
@@ -13223,6 +13299,8 @@ class _ToolAwareContentStreamTranslator:
         self.dropped_at_least = turn.at_least
         self.dropped_reason = turn.reason
         self.dropped_declared = turn.declared
+        self.dropped_first = turn.lost_first
+        self.dropped_first_reason = turn.first_reason
         # Text behind the last call of a tool turn does not stream, as before.
         after = "" if turn.calls else turn.after.strip()
         # Text in front of the call goes on where the sent text stopped.
@@ -28961,6 +29039,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "tool_calls_dropped",
     "tool_calls_dropped_reason",
     "tool_calls_dropped_at_least",
+    "tool_call_chat_markers_removed",
     # Stamped only when complete native calls stayed in the thinking.
     "tool_calls_left_in_reasoning",
     "raw_tool_markup_suppressed",
@@ -29185,6 +29264,7 @@ def _merge_final_bridge_stats_into_latest_metrics(
         "tool_calls_dropped",
         "tool_calls_dropped_reason",
         "tool_calls_dropped_at_least",
+        "tool_call_chat_markers_removed",
         "tool_calls_left_in_reasoning",
         "tool_parse_success",
         "tool_parse_fallback",
@@ -37330,7 +37410,22 @@ class _ThinkingContentStreamSplitter:
                 not native_ends_a_call(rest)
                 or (
                     not native_has_orphan_closer(rest)
-                    and (0 <= close < think or native_value_closed(text, start, think))
+                    and (
+                        NATIVE_OPENER_RE.search(rest) is None
+                        or (
+                            (
+                                native_value_closed(text, start, think)
+                                or (
+                                    0 <= close < think
+                                    and native_no_open_value(text, start, think)
+                                )
+                            )
+                            and getattr(
+                                read_native_block(text[:think], start), "code", None
+                            )
+                            != MARKUP_IN_VALUE
+                        )
+                    )
                 )
             ):
                 # No value is open at "</think>", or nothing behind it ends
@@ -45840,18 +45935,23 @@ def create_app(state: ServerState) -> FastAPI:
                     """Stats and log line for lost tool calls."""
                     source = extraction or content_tool_translator
                     dropped = int(getattr(source, "dropped_calls", 0) or 0)
-                    if dropped <= 0 or (
-                        single_tool_call_stream and stats.get("tool_calls_emitted")
-                    ):
-                        # One call per turn: the others are cut, not lost.
+                    reason = getattr(source, "dropped_reason", None)
+                    at_least = bool(getattr(source, "dropped_at_least", False))
+                    if single_tool_call_stream and stats.get("tool_calls_emitted"):
+                        # One call per turn: the calls behind it are cut, not
+                        # lost. One in front of it is lost.
+                        dropped = int(getattr(source, "dropped_first", 0) or 0)
+                        reason = getattr(source, "dropped_first_reason", None)
+                        at_least = False
+                    if dropped <= 0:
                         if stats.get("tool_parse_status") == "partial":
                             stats["tool_parse_status"] = "parsed"
                         return
                     _record_dropped_tool_calls(
                         stats,
                         dropped=dropped,
-                        reason=getattr(source, "dropped_reason", None),
-                        at_least=bool(getattr(source, "dropped_at_least", False)),
+                        reason=reason,
+                        at_least=at_least,
                         response_id=response_id,
                     )
                     dropped_declared[:] = getattr(source, "dropped_declared", ())
@@ -45863,23 +45963,31 @@ def create_app(state: ServerState) -> FastAPI:
                     sent, so the history holds it where the client gets it."""
                     dropped = int(stats.get("tool_calls_dropped") or 0)
                     reason = stats.get("tool_calls_dropped_reason")
-                    if dropped <= 0:
+                    markers = bool(stats.get("tool_call_chat_markers_removed"))
+                    if dropped <= 0 and not markers:
                         return []
                     if stats.get("tool_calls_emitted"):
                         if suppress_stream_tool_preamble:
                             # These clients get no content in a tool turn.
                             return []
-                    notice = _dropped_tool_calls_notice(
-                        dropped,
-                        reason,
-                        at_least=bool(stats.get("tool_calls_dropped_at_least")),
-                        declared=dropped_declared,
-                    )
+                    notices = [_CHAT_MARKERS_REMOVED_NOTICE] if markers else []
+                    if dropped > 0:
+                        notices.insert(
+                            0,
+                            _dropped_tool_calls_notice(
+                                dropped,
+                                reason,
+                                at_least=bool(stats.get("tool_calls_dropped_at_least")),
+                                declared=dropped_declared,
+                            ),
+                        )
+                    notice = "\n\n".join(notices)
                     sent = "".join(history_content_chunks)
                     if sent.strip():
                         newlines = len(sent) - len(sent.rstrip("\n"))
                         notice = "\n" * max(0, 2 - newlines) + notice
-                    stats["unexecuted_tool_call_notice"] = True
+                    if dropped > 0:
+                        stats["unexecuted_tool_call_notice"] = True
                     delta = {"content": notice}
                     remember_stream_delta(delta)
                     return [delta_payload_chunk(delta)]
@@ -46471,7 +46579,7 @@ def create_app(state: ServerState) -> FastAPI:
                                 ):
                                     yield mark_sse_sent(chunk)
                             raw_generated_text = (
-                                _strip_mtplx_internal_continuation_markers(
+                                _strip_continuation_markers_outside_calls(
                                     _strip_generated_chat_template_sentinels(
                                         str(generated.get("text") or "")
                                     )
@@ -46569,6 +46677,10 @@ def create_app(state: ServerState) -> FastAPI:
                                 stats["tool_calls_emitted"] = len(
                                     assistant_tool_calls or []
                                 )
+                                if assistant_tool_calls and _chat_markers_in_calls(
+                                    generated
+                                ):
+                                    stats["tool_call_chat_markers_removed"] = True
                                 note_dropped_tool_calls(stats, extraction)
                                 _record_calls_left_in_reasoning(
                                     stats, extraction, response_id=response_id
@@ -47635,7 +47747,7 @@ def create_app(state: ServerState) -> FastAPI:
         generated["stats"]["hidden_generation_repair_used"] = False
         generated["stats"]["early_tool_cancel_used"] = False
         if tools_active:
-            raw_text = _strip_mtplx_internal_continuation_markers(
+            raw_text = _strip_continuation_markers_outside_calls(
                 _strip_generated_chat_template_sentinels(
                     str(generated.get("text") or "")
                 )
@@ -47671,17 +47783,23 @@ def create_app(state: ServerState) -> FastAPI:
             generated["stats"]["tool_parser_source"] = extraction.parser_source
             generated["stats"]["tool_parse_status"] = extraction.status
             generated["stats"]["tool_calls_emitted"] = len(tool_calls or [])
+            if tool_calls and _chat_markers_in_calls(generated):
+                generated["stats"]["tool_call_chat_markers_removed"] = True
             dropped_calls = int(getattr(extraction, "dropped_calls", 0) or 0)
-            if tool_calls and _request_parallel_tool_calls(request) is False:
-                # One call per turn: the others are cut, not lost.
-                dropped_calls = 0
-                if extraction.status == "partial":
-                    generated["stats"]["tool_parse_status"] = "parsed"
             dropped_at_least = bool(getattr(extraction, "dropped_at_least", False))
+            dropped_reason = getattr(extraction, "dropped_reason", None)
+            if tool_calls and _request_parallel_tool_calls(request) is False:
+                # One call per turn: the calls behind it are cut, not lost. One
+                # in front of it is lost.
+                dropped_calls = extraction.dropped_first
+                dropped_reason = extraction.dropped_first_reason
+                dropped_at_least = False
+                if extraction.status == "partial" and not dropped_calls:
+                    generated["stats"]["tool_parse_status"] = "parsed"
             _record_dropped_tool_calls(
                 generated["stats"],
                 dropped=dropped_calls,
-                reason=getattr(extraction, "dropped_reason", None),
+                reason=dropped_reason,
                 at_least=dropped_at_least,
                 response_id=response_id,
             )
@@ -47733,12 +47851,16 @@ def create_app(state: ServerState) -> FastAPI:
                 if extraction is not None and extraction.cleaned_text
                 else ""
             )
+            if generated["stats"].get("tool_call_chat_markers_removed"):
+                assistant_content = _append_unexecuted_tool_notice(
+                    assistant_content, _CHAT_MARKERS_REMOVED_NOTICE
+                )
             if dropped_calls > 0:
                 assistant_content = _append_unexecuted_tool_notice(
                     assistant_content,
                     _dropped_tool_calls_notice(
                         dropped_calls,
-                        getattr(extraction, "dropped_reason", None),
+                        dropped_reason,
                         at_least=dropped_at_least,
                         declared=getattr(extraction, "dropped_declared", ()),
                     ),

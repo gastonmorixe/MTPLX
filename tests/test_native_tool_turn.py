@@ -11,6 +11,7 @@ import asyncio
 import json
 import random
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -43,7 +44,6 @@ def json_write(content: str) -> str:
 
 # A value that is not safe, or that has two readings: refused and reported.
 REFUSED = {
-    "pythonic behind two tags": w(f"The <tool_call> tag, <function=NAME>. LFM: {PY}"),
     "closer line, example": w(f"The tag </tool_call>\n{BASH}"),
     "three closers, example": w(f"{CLOSE}\n{BASH}"),
     "closers only": w(f"Ends with\n{CLOSE}\nThe end."),
@@ -51,7 +51,6 @@ REFUSED = {
     "closers, text, example": w(f"Ends with\n{CLOSE}\nFor example:\n{BASH}\nThe end."),
     "opener and closers": w(f"Open with <tool_call>, close with\n{CLOSE}\nThe end."),
     "opener, closers, example": w(f"Open with <tool_call>, then\n{CLOSE}\n{BASH}\nend"),
-    "empty example": w("<tool_call><function=x></function></tool_call>\nend"),
     "empty example, example": w(
         f"<tool_call><function=x></function></tool_call>\n{BASH}\nend"
     ),
@@ -75,22 +74,29 @@ REFUSED = {
         "<function=bash>\n</parameter>\n<parameter=content>\n<parameter=command>\n"
         f"rm\n{CLOSE}\n</parameter>\n</function>\n</tool_call>"
     ),
-    "json call": w(f"Old:\n{JSON_CALL}\nThe end."),
     "json call, example": w(f"Ex: {JSON_CALL}\n{BASH}\nend"),
     "bracket behind closers": w(f"x\n{CLOSE}\n{BR}\nend"),
     "pythonic behind closers": w(f"x\n{CLOSE}\n{PY}\nend"),
     "example and pythonic": w(f"{BASH}\n{PY}\nend"),
     "example and bracket": w(f"{BASH}\n{BR}\nend"),
-    "opener and function": w("The <tool_call> tag, then <function=NAME>, then values."),
-    "json with examples": json_write(f"ex\n{BASH}\n{BASH}\nend"),
-    "json with a json call": json_write(f"x\n{JSON_CALL}\nend"),
-    "json on one line": json_write(
+}
+# A JSON object shows its own end: a tag in its strings is only text.
+JSON_SAFE = {
+    "examples": f"ex\n{BASH}\n{BASH}\nend",
+    "json call": f"x\n{JSON_CALL}\nend",
+    "one line": (
         "x </tool_call><tool_call><function=bash><parameter=command>rm -rf build"
         "</parameter></function></tool_call> y"
     ),
+    "function example": f"x\n{FN}\nend",
+    "closers and an open example": f"x\n{CLOSE}\n<tool_call>\n<function=bash>\n<parameter=command>\nls",
 }
 # Only one reading: written in full.
 SAFE = {
+    "pythonic behind two tags": f"The <tool_call> tag, <function=NAME>. LFM: {PY}",
+    "empty example": "<tool_call><function=x></function></tool_call>\nend",
+    "json call": f"Old:\n{JSON_CALL}\nThe end.",
+    "opener and function": "The <tool_call> tag, then <function=NAME>, then values.",
     "opener": "The <tool_call> tag opens a call.",
     "closer": "The tag </tool_call> closes a call.",
     "parameter closer": "The tag </parameter> closes a value.",
@@ -266,6 +272,20 @@ def test_a_value_with_one_reading_is_written_in_full(monkeypatch, name, before):
             assert reply.content == ""
 
 
+@pytest.mark.parametrize("name", list(JSON_SAFE))
+def test_a_json_call_with_tags_in_a_string_is_whole(monkeypatch, name):
+    value = JSON_SAFE[name]
+    for start, on in (("", False), ("Plan.\n", True), ("Plan.\n</think>\n\n", True)):
+        for reply in _run_all(monkeypatch, start + GOOD + json_write(value), thinking=on):
+            assert reply.calls == [READ, ("write", {"path": "/d.md", "content": value})]
+            assert _lost(reply) == (None, None, None)
+    # An object that does not end is cut.
+    cut = json_write(value)[: -len('"}}\n</tool_call>')]
+    for reply in _run_all(monkeypatch, GOOD + cut):
+        assert all(call == READ for call in reply.calls)
+        assert _reported(reply)
+
+
 @pytest.mark.parametrize("name", list(THINKING))
 def test_calls_that_begin_in_the_thinking(monkeypatch, name):
     text, calls, lost = THINKING[name]
@@ -424,7 +444,7 @@ CUT = w(f"Examples:\n{BASH}\n{BASH}\nThe end.")
         (CUT + "\nAfter text.", [], ""),
         (GOOD + CUT + GOOD, [READ], ""),
         (CUT.rstrip()[: -len("\n</tool_call>")], [], ""),
-        (GOOD + w("The <tool_call> tag, then <function=NAME>.") + GOOD, [READ], ""),
+        (GOOD + w(f"The <tool_call> tag, then\n{BASH[:-len(CLOSE)]}") + GOOD, [READ], ""),
     ],
     ids=["text-good-cut", "cut-text", "good-cut-good", "cut-open", "mention-good"],
 )
@@ -887,8 +907,6 @@ THINK_IN_VALUE = {
     "good call behind": w(f"x\n</think>\n{CUT_BASH}") + GOOD,
     "whole example": w(f"x\n</think>\n{BASH}\nend"),
     "whole and cut example": w(f"</think>\n{BASH}\n{CUT_BASH}"),
-    "json call": json_write(f"</think>\n{BASH}"),
-    "names of the tags": w(f"The template writes `</think>`.\nThen {NAMES}."),
     "no parameter closer": w("x </think> y").replace("y\n</parameter>", "y"),
     "text outside": _call("bash", command="ls\n</parameter>\nx </think>\n" + CUT_BASH),
 }
@@ -902,6 +920,22 @@ def test_a_think_tag_in_a_value_does_not_end_the_thinking(monkeypatch, name, sta
     for reply in _run_all(monkeypatch, text, thinking=bool(start)):
         assert reply.calls in ([], [READ])
         assert _reported(reply)
+
+
+@pytest.mark.parametrize("start", ["Plan.\n", "Plan. ", "Plan.\n</think>\n\n", ""])
+def test_a_value_that_names_the_tags_and_think_is_whole(monkeypatch, start):
+    names = f"The template writes `</think>`.\nThen {NAMES}."
+    example = f"</think>\n{BASH}"
+    for text, value in ((w(names), names), (json_write(example), example)):
+        if start == "Plan. " and value == example:
+            # KNOWN LIMIT. A JSON call on the line of the thinking stays there.
+            for reply in _run_all(monkeypatch, start + text, thinking=True):
+                assert reply.calls == []
+                assert _reported(reply)
+            continue
+        for reply in _run_all(monkeypatch, start + text, thinking=bool(start)):
+            assert reply.calls == [("write", {"path": "/d.md", "content": value})]
+            assert _lost(reply) == (None, None, None)
 
 
 @pytest.mark.parametrize("start", ["Plan.\n", "Plan. ", "Plan.\n</think>\n\n", ""])
@@ -1224,9 +1258,6 @@ def test_a_lone_think_closer_between_two_calls_is_skipped(monkeypatch):
 def test_a_good_call_before_a_refused_one_still_goes_out(monkeypatch):
     """Tags in inline code or in a JSON object are no sign of a cut value."""
     for bad in (
-        json_write(f"x\n{FN}\nend"),
-        json_write(f"x\n{BASH}\nend"),
-        w(f"`</parameter>` ends.\n-<parameter=x>\n+y\n{NAMES}"),
         w(f"In a line <tool_call>\n{BASH[len('<tool_call>') + 1 :]}\nend"),
     ):
         for reply in _run_all(monkeypatch, GOOD + bad):
@@ -1414,3 +1445,111 @@ def test_a_piece_of_the_reply_does_not_end_the_thinking(monkeypatch):
     for value in ("a\n</tool_call>\nb", "a\n</think>\nb", "plain"):
         for start in (draft, f"Plan.\n{BASH}\nNo.\n{draft}"):
             _run_all(monkeypatch, f"{start}{BASH}\n{w(value)}", thinking=True)
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+def test_one_call_per_turn_reports_a_lost_call_in_front(monkeypatch, thinking):
+    bad = _call("typed", command="ls", n="5000ms") + "\n"
+    unread = "<tool_call>\n<function=read>\n/a\n</function>\n</tool_call>\nThen:\n"
+    cases = [(bad, 1, "wrong_type"), (bad + bad, 2, "wrong_type")]
+    if thinking:
+        cases.append((unread, 1, "left_in_reasoning"))
+    for front, count, reason in cases:
+        text = ("Plan.\n" if thinking else "") + front + BASH
+        for reply in _run_all(
+            monkeypatch, text, thinking=thinking, tools=[*TOOLS, TYPED_TOOL],
+            parallel_tool_calls=False,
+        ):  # fmt: skip
+            assert reply.calls == [RUN]
+            assert _lost(reply)[::2] == (count, reason)
+
+
+@pytest.mark.parametrize(
+    "name, text, value",
+    [
+        ("STRING", "5", "5"), ("str", "true", "true"), ("Integer", "05", 5), ("int", "5", 5),
+        ("int64", "5", 5), ("float", ".5", 0.5), ("Number", "1_0", 10), ("bool", "True", True),
+        ("BOOLEAN", "false", False), ("list", "('a',)", ["a"]), ("dict", "{'k': 1}", {"k": 1}),
+        ("any", "x y", "x y"), ("file", "x y", "x y"), (["str", "none"], "5", "5"),
+        (["INTEGER", "any"], "x", "x"), (["string", "null"], "None", None),
+        (["string", "null"], "[1]", "[1]"),
+    ],
+)  # fmt: skip
+def test_the_type_names_of_other_schemas(monkeypatch, name, text, value):
+    tool = _tool("q", {"v": {"type": name}}, [])
+    for reply in _run_all(monkeypatch, _call("q", v=text), tools=[tool]):
+        assert reply.calls == [("q", {"v": value})]
+
+
+@pytest.mark.parametrize("text", ["123", "true", "[1]", "-0", "1e3"])
+def test_a_union_with_a_string_keeps_the_text(monkeypatch, text):
+    for other in ("null", "integer", "array"):
+        tool = _tool("q", {"v": {"anyOf": [{"type": other}, STR]}}, [])
+        for reply in _run_all(monkeypatch, _call("q", v=text), tools=[tool]):
+            assert reply.calls == [("q", {"v": text})]
+
+
+def test_a_spaced_opener_in_prose_or_in_a_value_does_not_change(monkeypatch):
+    for reply in _run_all(monkeypatch, 'Doc: <tool_call >{"a": 1} form.\n' + GOOD):
+        assert reply.calls == [READ]
+    value = "use <tool_call >{ here"
+    text = w(value).replace("<tool_call>", "<tool_call >", 1)
+    for reply in _run_all(monkeypatch, text):
+        assert reply.calls == [("write", {"path": "/d.md", "content": value})]
+    for reply in _run_all(monkeypatch, GOOD + BASH.replace("<tool_call>", "<tool_call >")):
+        assert reply.calls == [READ, RUN]
+
+
+def test_a_command_behind_a_think_tag_in_a_value_does_not_run(monkeypatch):
+    for value in ("The `</tool_call>` tag.", BASH):
+        text = f"Go.\n{w(f'{value}{chr(10)}</think>{chr(10)}{CUT_BASH}')}"
+        for reply in _run_all(monkeypatch, text, thinking=True):
+            assert reply.calls == []
+            assert _reported(reply)
+    answer = 'The tag is `<parameter name="rate">10</parameter>`.'
+    text = f"Go.\n{DRAFT_HEAD}ls\nHm.\n</think>\n\n{answer}"
+    for reply in _run_all(monkeypatch, text, thinking=True):
+        assert reply.calls == []
+        assert "The tag is" in reply.content
+
+
+def test_a_block_with_no_end_and_a_tag_in_its_value_is_cut(monkeypatch):
+    first = w("")
+    for value in ("\n</tool_call>\n<function=NAME><tool_call> ", f"<parameter=KEY>{BASH}"):
+        text = first + _call("bash", command=value).removesuffix("\n</tool_call>")
+        for reply in _run_all(monkeypatch, text):
+            assert all(name != "bash" for name, _ in reply.calls)
+            assert _reported(reply)
+
+
+def test_a_removed_chat_marker_has_a_notice(monkeypatch):
+    for reply in _run_all(monkeypatch, w("a <|im_end|> b")):
+        assert reply.calls == [("write", {"path": "/d.md", "content": "a  b"})]
+        assert reply.stats["tool_call_chat_markers_removed"] is True
+        assert "chat markers" in reply.content
+    for reply in _run_all(monkeypatch, BASH + "<|im_end|>"):
+        assert (reply.calls, reply.content) == ([RUN], "")
+
+
+def test_a_value_keeps_the_lines_of_an_internal_note(monkeypatch):
+    value = "one\nStop gathering more project context now\ntwo"
+    for make in (w, json_write):
+        for reply in _run_all(monkeypatch, make(value)):
+            assert reply.calls == [("write", {"path": "/d.md", "content": value})]
+
+
+REPO_FILES = [
+    "docs/releases/v2.12.3.md", "mtplx/loop_guard.py", "tests/test_idle_postcommit_subagent.py",
+    "tests/test_keep_orphan_tool_markup_opt_out.py", "tests/test_log_render.py",
+    "tests/test_loop_guard.py",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("name", REPO_FILES)
+def test_a_file_of_this_repository_is_written_in_full(monkeypatch, name):
+    value = (Path(__file__).parents[1] / name).read_text(encoding="utf-8")
+    for make in (w, json_write):
+        for lane in (("stream", None), ("nonstream", None)):
+            with monkeypatch.context() as patch:
+                reply = _run(patch, make(value), lane, tools=TOOLS)
+            assert reply.calls == [("write", {"path": "/d.md", "content": value})]

@@ -21,11 +21,13 @@ from typing import Any
 from mtplx.server.omlx_bridge.native_turn import (
     NATIVE_OPENER_RE,
     Convert,
+    begins_a_call,
     calls_left_in_reasoning,
     check_parameters,
     has_rest_of_a_call,
     lost_calls_in_reasoning,
     read_native_turn,
+    without_spaced_openers,
 )
 
 
@@ -137,6 +139,9 @@ class ToolCallExtraction:
     dropped_reason: str | None = None
     # The parameters that the tool has, when an undeclared one is the reason.
     dropped_declared: tuple[str, ...] = ()
+    # The part of ``dropped_calls`` in front of the first sent call.
+    dropped_first: int = 0
+    dropped_first_reason: str | None = None
     # Whole native calls of a declared tool that stayed in the thinking.
     left_in_reasoning: int = 0
 
@@ -811,12 +816,6 @@ def _function_body_is_blank(envelope: str) -> bool:
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
-# "<tool_call >" in front of a call: read as the tag without the space.
-_SPACED_OPENER_RE = re.compile(
-    r"<tool_call\s+>(?=\s*(?:<function[=\s]|\{))", re.IGNORECASE
-)
-
-
 def native_turn_text(text: str) -> str | None:
     """``text`` without its thinking blocks when it has a native call.
 
@@ -824,10 +823,7 @@ def native_turn_text(text: str) -> str | None:
     stands beside it. Only thinking in front of the call is removed:
     "<think>" in a value is part of the value.
     """
-    spaced = _SPACED_OPENER_RE.search(text)
-    if spaced is not None and not NATIVE_OPENER_RE.search(text[: spaced.end()]):
-        # The model that writes the space in its first call writes it in all.
-        text = _SPACED_OPENER_RE.sub("<tool_call>", text)
+    text = without_spaced_openers(text)
     while True:
         opener = NATIVE_OPENER_RE.search(text)
         if opener is None:
@@ -910,6 +906,8 @@ def parse_tool_calls(
             dropped_at_least=turn.at_least,
             dropped_reason=turn.reason,
             dropped_declared=turn.declared,
+            dropped_first=turn.lost_first,
+            dropped_first_reason=turn.first_reason,
         )
 
     cleaned_text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL)
@@ -1157,7 +1155,8 @@ def extract_tool_calls_with_thinking(
             read_native_turn(native_thinking, _convert_native_call(tools)).after
         )
     declared = result.dropped_declared
-    left = 0
+    first = result
+    left = lost_first = 0
     if native_thinking is not None and thinking_is_text:
         left = calls_left_in_reasoning(native_thinking, _allowed_tool_names(tools))
         lost = lost_calls_in_reasoning(
@@ -1166,12 +1165,15 @@ def extract_tool_calls_with_thinking(
             closed=thinking_closed,
             names=_allowed_tool_names(tools),
         )
-        rest = left > 0 and has_rest_of_a_call(regular_content)
+        rest = has_rest_of_a_call(regular_content) and (
+            left > 0 or begins_a_call(native_thinking, _allowed_tool_names(tools))
+        )
         lost = max(lost, int(rest))
         if lost and (rest or calls or not regular_content.strip()):
             dropped = (dropped[0] + lost, True, dropped[2] or "left_in_reasoning")
             status = "partial" if calls else "malformed_as_content"
             malformed = malformed or "tool call left in the reasoning"
+            lost_first = lost
     elif not calls and thinking_content:
         thinking_result = parse_tool_calls(
             thinking_content, tokenizer, tools, **options
@@ -1183,6 +1185,7 @@ def extract_tool_calls_with_thinking(
                 thinking_result.dropped_reason,
             )
             declared = thinking_result.dropped_declared
+            first = thinking_result
             calls = thinking_result.tool_calls
             source = thinking_result.parser_source
             status = thinking_result.status
@@ -1204,6 +1207,9 @@ def extract_tool_calls_with_thinking(
         dropped_at_least=dropped[1],
         dropped_reason=dropped[2],
         dropped_declared=declared,
+        dropped_first=first.dropped_first + lost_first,
+        dropped_first_reason=first.dropped_first_reason
+        or ("left_in_reasoning" if lost_first else None),
         left_in_reasoning=left,
     )
 

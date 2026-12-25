@@ -140,17 +140,21 @@ def test_stream_never_sends_a_call_from_inside_a_value(monkeypatch, step, block)
     assert reply.content.count(NOTICE) == 1
 
 
-def test_native_parser_does_not_send_a_cut_write():
+SOURCE_VALUE = SOURCE_WITH_LITERAL.split("<parameter=content>\n")[1].rsplit(END, 1)[0]
+
+
+def test_native_parser_sends_source_with_a_literal_whole():
     result = parse_tool_calls(SOURCE_WITH_LITERAL + GOOD, NATIVE, TOOLS)
-    # The call behind the cut block can be part of the value: nothing is sent.
-    assert result.tool_calls is None
-    assert (result.dropped_calls, result.dropped_reason) == (1, "markup_in_value")
+    calls = [json.loads(c["function"]["arguments"]) for c in result.tool_calls]
+    assert calls == [{"path": "/t.py", "content": SOURCE_VALUE}, {"path": "/a"}]
+    assert result.dropped_calls == 0
 
 
 @pytest.mark.parametrize("step", STEPS)
-def test_stream_does_not_send_a_cut_write(monkeypatch, step):
+def test_stream_sends_source_with_a_literal_whole(monkeypatch, step):
     reply = _run(monkeypatch, SOURCE_WITH_LITERAL + GOOD, ("stream", step), tools=TOOLS)
-    assert "write" not in [name for name, _ in reply.calls]
+    write = ("write", {"path": "/t.py", "content": SOURCE_VALUE})
+    assert reply.calls == [write, ("read", {"path": "/a"})]
 
 
 def test_own_parser_does_not_go_on_inside_a_value():
