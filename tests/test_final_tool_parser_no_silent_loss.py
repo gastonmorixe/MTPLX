@@ -117,7 +117,7 @@ def test_undeclared_name_beside_a_declared_one_reaches_the_client(tokenizer) -> 
     text = call("read", path="/a") + "\n" + call("unknown_tool", x="1")
     result = parse_tool_calls(text, tokenizer, TOOLS)
     assert (sent(result), result.dropped_calls) == ([], 1)
-    assert (result.dropped_reason, result.dropped_at_least) == ("markup_in_value", True)
+    assert (result.dropped_reason, result.dropped_at_least) == ("undeclared_tool", True)
 
 
 @pytest.mark.parametrize("tokenizer", [NATIVE, None], ids=["native", "own"])

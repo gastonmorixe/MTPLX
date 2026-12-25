@@ -932,7 +932,7 @@ def test_a_mention_of_the_tags_stays_thinking(monkeypatch, prose):
 
 def test_a_fenced_example_with_a_think_tag_in_its_value(monkeypatch):
     fence = "Look:\n```\n"
-    whole = f"{fence}{w(f'a </think> b')}```\n</think>\n\nDone."
+    whole = f"{fence}{w('a </think> b')}```\n</think>\n\nDone."
     for reply in _run_all(monkeypatch, whole, thinking=True):
         assert (reply.calls, reply.content) == ([], "Done.")
     for reply in _run_all(
@@ -947,7 +947,6 @@ BALANCED = {
     "table": f"End:\n{CLOSE}\n\n| <tool_call> | open |\n| <function=N> | name |\n| <parameter=K> | key |",
     "python source": f'END = """{CLOSE}"""\nSTART = "<tool_call><function=NAME><parameter=KEY>"\n',
     "xml names": f"End:\n{CLOSE}\n<tool_call> <function> <parameter> are the names",
-    "undeclared example": f"End:\n{CLOSE}\n<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE",
 }
 
 
@@ -1071,7 +1070,7 @@ def test_a_letter_that_grows_in_lower_case(monkeypatch, count):
         (f"{odd} plan. {call}\n{GOOD}", True, [echo, READ]),
         (f"{odd} plan.\n</think>\n\n{odd} x\n{call}", True, [echo]),
         (f"Plan.\n{call}\n</think>\n\n{BASH}", True, [RUN]),
-        (f"Plan.\n{call}\nNow:\n{BASH}", True, [RUN]),
+        (f"Plan.\n{call}\nNow:\n</think>\n\n{BASH}", True, [RUN]),
     ):
         for reply in _run_all(monkeypatch, text, thinking=thinking):
             assert reply.calls == calls
@@ -1118,10 +1117,20 @@ def test_an_undeclared_call_behind_a_value_is_a_sign_of_a_cut(monkeypatch):
         for reply in _run_all(monkeypatch, text, tools=tools):
             assert reply.calls == calls
             assert _lost(reply) == (None, None, None)
-    for text, calls in ((GOOD + UNDECLARED, []), (now + GOOD + UNDECLARED, [("now", {})])):
+    for text, calls in (
+        (GOOD + UNDECLARED, []),
+        (now + GOOD + UNDECLARED, [("now", {})]),
+        (w(f"End:\n{CLOSE}\n<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE"), []),
+        (w("The <tool_call> tag") + UNDECLARED, []),
+    ):
         for reply in _run_all(monkeypatch, text, tools=tools):
             assert reply.calls == calls
-            assert _lost(reply) == (1, True, "markup_in_value")
+            assert _lost(reply) == (1, True, "undeclared_tool")
+            assert "a tool that does not exist" in reply.content
+    # With a declared tool, this is equal to two clean calls: a known limit.
+    text = w(f"End:\n{CLOSE}\n{DRAFT_HEAD}ls")
+    for reply in _run_all(monkeypatch, text, tools=tools):
+        assert reply.calls == [("write", {"path": "/d.md", "content": "End:"}), LS_CALL]
 
 
 def test_a_tool_response_behind_a_call_in_the_thinking(monkeypatch):
@@ -1157,7 +1166,8 @@ def test_a_value_that_json_cannot_read_stays_text(monkeypatch, key, value):
 def test_a_json_call_with_an_odd_value_gives_no_http_error(monkeypatch):
     call = '<tool_call>\n{"name": "odd", "arguments": {"n": %s}}\n</tool_call>'
     for raw, value in (("9" * 5000, "9" * 5000), ('"\\ud800"', "\ud800")):
-        for reply in _run_all(monkeypatch, GOOD + call % raw, tools=[*TOOLS, ODD_TOOL]):
+        tool = ODD_TOOL if raw[0] == "9" else _tool("odd", {"n": STR})
+        for reply in _run_all(monkeypatch, GOOD + call % raw, tools=[*TOOLS, tool]):
             assert reply.calls == [READ, ("odd", {"n": value})]
 
 
@@ -1176,10 +1186,10 @@ def test_a_saved_turn_has_the_same_calls_as_the_client():
 
 @pytest.mark.parametrize("lane", LANES, ids=str)
 def test_one_call_without_parallel_calls(monkeypatch, lane):
-    odd = _call("odd", n="x")
+    odd, tool = _call("odd", n="x"), _tool("odd", {"n": {"type": "string", "enum": ["y"]}})
     for text, first in ((f"{odd}\n{GOOD}", ("odd", {"n": "x"})), (GOOD + odd, READ)):
         reply = _run(
-            monkeypatch, text, lane, tools=[*TOOLS, ODD_TOOL], parallel_tool_calls=False
+            monkeypatch, text, lane, tools=[*TOOLS, tool], parallel_tool_calls=False
         )
         assert reply.calls == [first]
         assert not _notice(reply)
@@ -1243,3 +1253,164 @@ def test_many_tags_and_ticks_are_read_in_linear_time():
             read_native_turn(text, convert, names=["read", "write", "bash"])
             _stream_calls(text, len(text))
             assert time.perf_counter() - started < 3.0
+
+
+OPEN_FORMS = {
+    "bracket": 'I use [Calling tool: read({"path": now.',
+    "invoke": 'The form <x:tool_call><invoke name="a"> is old.',
+    "arg_key": "The form <tool_call>read<arg_key> is GLM.",
+    "pythonic": "The form <|tool_call_start|>[read( is Liquid.",
+}
+
+
+@pytest.mark.usefixtures("tokenizer")
+@pytest.mark.parametrize("gap", [" ", "\n", "\n\n"])
+@pytest.mark.parametrize("name", list(OPEN_FORMS))
+def test_an_open_call_of_an_other_format_is_only_text(monkeypatch, name, gap):
+    for reply in _run_all(monkeypatch, f"{OPEN_FORMS[name]}{gap}{GOOD}{BASH}"):
+        assert reply.calls == [READ, RUN]
+        assert _lost(reply) == (None, None, None)
+
+
+def test_a_native_example_in_a_broken_bracket_call_is_no_call(monkeypatch):
+    text = '[Calling tool: write({"path": "/o", "content": "a "quote" %s"})]' % BASH
+    for reply in _run_all(monkeypatch, text):
+        assert reply.calls == []
+        assert _reported(reply)
+
+
+TYPED_TOOL = _tool(
+    "typed",
+    {
+        "command": STR,
+        "n": {"type": "integer"},
+        "b": {"type": "boolean"},
+        "a": {"type": "array"},
+        "o": {"anyOf": [{"type": "object"}, {"type": "null"}]},
+        "id": {"type": ["string", "integer"]},
+        "mode": {"type": "string", "enum": ["x", "y"]},
+        "any": {},
+    },
+)
+
+
+@pytest.mark.parametrize("key", ["n", "b", "a", "o"])
+def test_a_value_with_a_wrong_type_is_refused(monkeypatch, key):
+    bad = _call("typed", command="ls", **{key: "5 </think> more"})
+    for reply in _run_all(monkeypatch, f"{GOOD}{bad}", tools=[*TOOLS, TYPED_TOOL]):
+        assert reply.calls == [READ]
+        assert _lost(reply)[0] == 1
+        assert _lost(reply)[2] == "wrong_type"
+        assert "does not match its type" in reply.content
+
+
+@pytest.mark.parametrize(
+    "key, value", [("id", "1a"), ("mode", "z"), ("any", "1a"), ("o", "null"), ("n", "5")]
+)
+def test_a_value_that_can_be_text_is_sent(monkeypatch, key, value):
+    call = _call("typed", command="ls", **{key: value})
+    for reply in _run_all(monkeypatch, f"{GOOD}{call}", tools=[*TOOLS, TYPED_TOOL]):
+        assert [name for name, _ in reply.calls] == ["read", "typed"]
+        assert _lost(reply) == (None, None, None)
+
+
+LS_CALL = ("bash", {"command": "ls"})
+FAKE = "<tool_response>\nok\n</tool_response>\n"
+DRAFT_HEAD = "<tool_call>\n<function=bash>\n<parameter=command>\n"
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [
+        f"{BASH}\n{FAKE}",
+        f"{BASH}\n{BASH}\n{FAKE}",
+        '<tool_call>\n{"name": "bash", "arguments": {"command": "x"}}\n</tool_call>\n' + FAKE,
+        f"{DRAFT_HEAD}x\n</parameter>\n",
+        f"{DRAFT_HEAD}x\n</parameter>\n</function>\n",
+        '<tool_call>\n{"name": <name>, "arguments": <args>}\n</tool_call>\n',
+        f"{BASH}\nNo, wait.\n",
+    ],
+)
+def test_a_draft_ends_with_the_thinking(monkeypatch, draft):
+    for behind, calls in (("It is done.", []), (GOOD, [READ])):
+        text = f"Plan:\n{draft}</think>\n\n{behind}"
+        for reply in _run_all(monkeypatch, text, thinking=True):
+            assert reply.calls == calls
+            assert _lost(reply)[0] is None
+            assert behind == GOOD or "It is done." in reply.content
+
+
+def test_an_open_draft_does_not_take_the_answer(monkeypatch):
+    for draft in (DRAFT_HEAD, DRAFT_HEAD + "ls\nNo."):
+        text = f"{draft}\n</think>\n\nThe answer is 42."
+        for reply in _run_all(monkeypatch, text, thinking=True):
+            assert (reply.calls, reply.content) == ([], "The answer is 42.")
+    # The value is open at "</think>": the call behind it can be a part of it.
+    text = f"Plan.\n{DRAFT_HEAD}ls\n</think>\n\n{GOOD}"
+    for reply in _run_all(monkeypatch, text, thinking=True):
+        assert reply.calls == []
+        assert _reported(reply)
+
+
+def test_a_call_behind_an_example_with_a_value_in_the_thinking(monkeypatch):
+    value = f"A call ends with\n{CLOSE}\nand begins with\n{DRAFT_HEAD}rm -rf build"
+    for before in ("", GOOD):
+        text = f"Plan.\n{before}{w(value)}"
+        for reply in _run_all(monkeypatch, text, thinking=True):
+            assert reply.calls == []
+            assert _reported(reply)
+    example = "<tool_call><function=NAME>...</function></tool_call> is the form.\n"
+    for reply in _run_all(monkeypatch, example + BASH, thinking=True):
+        assert reply.calls == [RUN]
+
+
+def test_a_one_line_call_in_a_sentence_keeps_the_good_call(monkeypatch):
+    line = "<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>"
+    for reply in _run_all(monkeypatch, f"{GOOD}\nThen {line}"):
+        assert reply.calls == [READ]
+        assert _lost(reply) == (1, None, "text_between_calls")
+
+
+@pytest.mark.parametrize(
+    "key, text, value",
+    [
+        ("b", "True", True), ("b", "FALSE", False), ("n", "05", 5), ("n", "+5", 5),
+        ("n", "5.0", 5), ("n", "1e3", 1000), ("a", "['x']", ["x"]), ("a", '["x",]', ["x"]),
+        ("o", "{'k': 1}", {"k": 1}), ("o", "None", None),
+    ],
+)  # fmt: skip
+def test_a_value_with_one_reading_gets_its_type(monkeypatch, key, text, value):
+    call = _call("typed", command="ls", **{key: text})
+    for reply in _run_all(monkeypatch, call + "\n" + GOOD, tools=[*TOOLS, TYPED_TOOL]):
+        assert reply.calls == [("typed", {"command": "ls", key: value}), READ]
+        assert _lost(reply) == (None, None, None)
+
+
+@pytest.mark.parametrize("key, text", [("n", "NaN"), ("n", "1e999"), ("n", ""), ("b", "yes")])
+def test_only_the_call_with_a_wrong_type_is_refused(monkeypatch, key, text):
+    call = _call("typed", command="ls", **{key: text})
+    for reply in _run_all(monkeypatch, GOOD + call + GOOD, tools=[*TOOLS, TYPED_TOOL]):
+        assert reply.calls == [READ, READ]
+        assert _lost(reply) == (1, None, "wrong_type")
+
+
+@pytest.mark.usefixtures("tokenizer")
+@pytest.mark.parametrize("prose", [*MENTIONS[:2], *MENTIONS[3:5]])
+def test_prose_about_an_other_format_goes_out_one_time(monkeypatch, prose):
+    for reply in _run_all(monkeypatch, f"{prose}\n\n{w(BASH + ' x')}"):
+        assert reply.calls == []
+        assert reply.content.startswith(prose + "\n\n[")
+        assert reply.content.count(prose[:12]) == 1
+
+
+def test_a_space_in_the_opening_tag(monkeypatch):
+    text = (GOOD + BASH).replace("<tool_call>", "<tool_call >")
+    for reply in _run_all(monkeypatch, text):
+        assert reply.calls == [READ, RUN]
+
+
+def test_a_piece_of_the_reply_does_not_end_the_thinking(monkeypatch):
+    draft = f"Plan. {DRAFT_HEAD}x\n</parameter>\nNo.\n{BASH}</think>"
+    for value in ("a\n</tool_call>\nb", "a\n</think>\nb", "plain"):
+        for start in (draft, f"Plan.\n{BASH}\nNo.\n{draft}"):
+            _run_all(monkeypatch, f"{start}{BASH}\n{w(value)}", thinking=True)

@@ -17,6 +17,7 @@ does not host web search, tool search, MCP, code interpreter, or similar tools.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import asyncio
 import inspect
@@ -264,15 +265,21 @@ from mtplx.server.omlx_bridge.native_turn import (
     OTHER_FORMAT,
     TAG_RE as NATIVE_TOOL_TAG_RE,
     UNCLOSED,
+    UNDECLARED_TOOL,
     UNREADABLE,
+    WRONG_TYPE,
     XML_CLOSERS,
     TwoReadings,
     block_tool_name as native_block_tool_name,
     check_parameters,
+    ends_a_call as native_ends_a_call,
+    has_orphan_closer as native_has_orphan_closer,
     native_block_end,
+    other_call_start as native_other_call_start,
     read_block as read_native_block,
     read_native_turn,
     value_begins as native_value_begins,
+    value_closed as native_value_closed,
 )
 from mtplx.server.omlx_bridge.tool_calling import (
     PYTHONIC_TOOL_CALL_END,
@@ -8582,6 +8589,7 @@ _DROPPED_TOOL_CALL_REASONS = {
     "parameter_not_closed": ("a parameter was not closed", ""),
     "undeclared_parameter": ("a call has a parameter that the tool does not have", ""),
     "left_in_reasoning": ("a call was inside the thinking", ""),
+    WRONG_TYPE: ("a parameter does not match its type", ", with the correct type"),
 }
 # With these, the same call again fails again: the text says what to do.
 _DROPPED_TOOL_CALL_ADVICE = {
@@ -8590,6 +8598,10 @@ _DROPPED_TOOL_CALL_ADVICE = {
         "call: write that XML escaped or in parts"
     ),
     OTHER_FORMAT: "a call in another format was not run: use the native format",
+    UNDECLARED_TOOL: (
+        "a call to a tool that does not exist stood behind other calls: send the "
+        "other calls again, only with the tools of this request"
+    ),
 }
 
 
@@ -9120,6 +9132,63 @@ def _tool_fed_retry_is_parsed_call(
     )
 
 
+def _matches_schema_type(value: Any, schema: Any) -> bool:
+    """False when ``value`` has a wrong type and the type cannot be text.
+
+    An enum is not checked: the client rejects such a value."""
+    if not isinstance(schema, dict):
+        return True
+    for key in ("anyOf", "oneOf"):
+        if isinstance(schema.get(key), list) and schema[key]:
+            return any(_matches_schema_type(value, item) for item in schema[key])
+    types = _schema_type_names(schema)
+    if not types or "string" in types:
+        return True
+    if value is None:
+        return True
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return False
+        if value.is_integer() and "integer" in types:
+            return True
+    if isinstance(value, str):
+        try:
+            json.loads(value)
+        except json.JSONDecodeError:
+            pass
+        except (ValueError, RecursionError):
+            return True  # JSON that Python cannot read goes on as text.
+    return _json_schema_value_matches(value, {"type": sorted(types)})
+
+
+def _value_for_schema_type(value: str, schema: Any) -> Any:
+    """``True``, ``05``, ``.5`` or a Python list, when the schema wants such a
+    value and the text has only that reading. If not, ``value`` as it is."""
+    if _matches_schema_type(value, schema):
+        return value
+    text = value.strip()
+    readings: list[Any] = []
+    if text.lower() in {"true", "false"}:
+        readings.append(text.lower() == "true")
+    elif text.lower() in {"null", "none"}:
+        readings.append(None)
+    elif re.fullmatch(r"[+-]?\d{1,4000}", text):
+        readings.append(int(text))
+    elif re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", text):
+        readings.append(float(text))
+    elif text[:1] in {"[", "{"}:
+        try:
+            literal = ast.literal_eval(text)
+            json.dumps(literal, allow_nan=False)
+            readings.append(literal)
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+            pass
+    for reading in readings:
+        if _matches_schema_type(reading, schema):
+            return reading
+    return value
+
+
 def _native_call_converter(tools: list[dict[str, Any]] | None) -> Any:
     """Names and arguments of a native call as the client gets them.
 
@@ -9128,6 +9197,7 @@ def _native_call_converter(tools: list[dict[str, Any]] | None) -> Any:
     specs = list(tools or [])
 
     def convert(name: str, raw: Any) -> tuple[str, dict[str, Any], str | None]:
+        name = name.strip("\"'")
         canonical = _canonical_tool_name_for_model_output(name, specs)
         if canonical is None:
             canonical = name
@@ -9154,6 +9224,17 @@ def _native_call_converter(tools: list[dict[str, Any]] | None) -> Any:
                 raw,
                 _tool_schema_for_name(specs, tool_name=canonical),
             )
+        for key, value in arguments.items():
+            schema = _tool_parameter_schema(
+                specs, tool_name=canonical, parameter_name=key
+            )
+            if isinstance(value, str):
+                value = arguments[key] = _value_for_schema_type(value, schema)
+            if not _matches_schema_type(value, schema):
+                # A cut value can also make such a parameter.
+                raise TwoReadings(
+                    WRONG_TYPE, f"tool '{canonical}': '{key}' does not match its type"
+                )
         try:
             dump_tool_arguments(arguments)
         except (ValueError, RecursionError):
@@ -12828,6 +12909,8 @@ class _ToolAwareContentStreamTranslator:
         # only the full turn shows whether a value was cut.
         self._held: list[str] = []
         self._sent_text = False
+        # The strict reader read the turn, and its text went to the client.
+        self.native_turn_read = False
         self._single_call = bool(single_call)
         self._one_call_per_turn = bool(single_call)
         self._first_close_seen = False
@@ -13128,6 +13211,7 @@ class _ToolAwareContentStreamTranslator:
         if self._one_call_per_turn:
             del turn.calls[1:]
         self._mode = "done"
+        self.native_turn_read = True
         self._suppress_remaining_tool_text = True
         self._suppressed_tool_markup = True
         self.tool_parser_dialect = (
@@ -13140,14 +13224,18 @@ class _ToolAwareContentStreamTranslator:
         self.dropped_reason = turn.reason
         self.dropped_declared = turn.declared
         # Text behind the last call of a tool turn does not stream, as before.
-        after = "" if turn.calls else turn.after
-        for part in (turn.before.strip(), after.strip()):
-            if part:
-                deltas.extend(
-                    self._content_delta(
-                        f"\n\n{part}" if self._sent_text or deltas else part
-                    )
+        after = "" if turn.calls else turn.after.strip()
+        # Text in front of the call goes on where the sent text stopped.
+        before = turn.before.rstrip()
+        before = before if self._sent_text else before.lstrip()
+        if before:
+            deltas.extend(self._content_delta(before))
+        if after:
+            deltas.extend(
+                self._content_delta(
+                    f"\n\n{after}" if self._sent_text or deltas else after
                 )
+            )
         if not turn.calls or (turn.mismatch and final_parse_follows):
             # The final parser reads the same turn. It sends a call that does
             # not agree with its schema.
@@ -13179,6 +13267,9 @@ class _ToolAwareContentStreamTranslator:
         idx = lowered.find(self._START_MARKER)
         if idx >= 0:
             candidates.append(idx)
+            other = native_other_call_start(text, idx)
+            if other >= 0:
+                candidates.append(other)
         ns_match = _NAMESPACED_TOOL_CALL_START_RE.search(text)
         if ns_match:
             candidates.append(ns_match.start())
@@ -37092,6 +37183,9 @@ class _ThinkingContentStreamSplitter:
         self._thinking_calls_are_text = False
         # An example of a call stands in this thinking.
         self._thinking_has_example = False
+        # The same, with a value. That value can be cut, and a call behind it
+        # can be an example that it holds.
+        self._thinking_has_value_example = False
         # "</think>" ended the thinking, not a call: a block that stayed in
         # front of it was a draft.
         self.thinking_closed = False
@@ -37224,11 +37318,24 @@ class _ThinkingContentStreamSplitter:
     _TOOL_RESPONSE_MARKER = "<tool_response"
 
     def _can_hold_think_close(
-        self, text: str, start: int, think: int, close: int
+        self, text: str, start: int, think: int, close: int, *, final: bool
     ) -> bool:
         """True when the block at ``start``, which is not clean, is a call of a
         declared tool with a value that begins in front of its first closing
         tag or "</think>"."""
+        if think >= 0 and final:
+            # Only the full reply shows this: a piece gives an other answer.
+            rest = text[think + len(THINK_CLOSE) :]
+            if rest.strip() and (
+                not native_ends_a_call(rest)
+                or (
+                    not native_has_orphan_closer(rest)
+                    and (0 <= close < think or native_value_closed(text, start, think))
+                )
+            ):
+                # No value is open at "</think>", or nothing behind it ends
+                # this block: the tag ends the thinking.
+                return False
         ends = [index for index in (think, close) if index >= 0]
         if not native_value_begins(text, start, min(ends, default=len(text))):
             return False
@@ -37252,7 +37359,7 @@ class _ThinkingContentStreamSplitter:
         end, _settled = native_block_end(text, 0)
         if end is not None:
             return "text", end
-        if not self._can_hold_think_close(text, 0, think, close):
+        if not self._can_hold_think_close(text, 0, think, close, final=final):
             decided = final or think >= 0 or close >= 0
             return ("text" if decided else "hold"), 0
         # The end of the fence or of the quote also ends the example.
@@ -37294,7 +37401,7 @@ class _ThinkingContentStreamSplitter:
             if block_end is None:
                 close = _find_casefold(text, self._TOOL_CALL_CLOSE_MARKER, begin)
                 think = _find_casefold(text, THINK_CLOSE, begin)
-                if self._can_hold_think_close(text, begin, think, close):
+                if self._can_hold_think_close(text, begin, think, close, final=final):
                     # "</think>" can stand in a value of this call: only the
                     # strict reader judges the text, and it reports the loss.
                     return ("call" if final else "hold"), len(text)
@@ -37334,8 +37441,11 @@ class _ThinkingContentStreamSplitter:
                 continue
             if rest.startswith(self._TOOL_RESPONSE_MARKER):
                 # The model wrote the answer of the tool itself: the block was
-                # a call, not an example.
-                return "call", end
+                # a call, or a log that it read when an answer follows.
+                think = _find_casefold(text, THINK_CLOSE, end)
+                if think >= 0 and text[think + len(THINK_CLOSE) :].strip():
+                    return "text", end
+                return ("call" if final else "hold"), end
             partial = self._PARTIAL_NATIVE_OPENER_RE.match(rest)
             if (
                 not rest
@@ -37347,7 +37457,10 @@ class _ThinkingContentStreamSplitter:
                 # Only more text, or the end of the turn, decides this.
                 return ("call" if final else "wait"), end
             # Behind an unclean block, the rest can be the inside of a value.
-            self._thinking_calls_are_text = not clean
+            has_value = native_value_begins(text, 0, end)
+            self._thinking_calls_are_text = not clean and has_value
+            if clean and has_value:
+                self._thinking_has_value_example = True
             return "text", end
 
     # A call opens at "<tool_call" and closes at "</tool_call" (whatever
@@ -38210,12 +38323,15 @@ class _ThinkingContentStreamSplitter:
                         self._hold_from = 0
                         if block_verdict == "call" and self._thinking_has_example:
                             name = native_block_tool_name(self._pending, 0)
-                            if name and self._tool_names and (
-                                _canonical_tool_name_among(name, self._tool_names)
+                            if self._thinking_has_value_example or (
+                                name
+                                and self._tool_names
+                                and _canonical_tool_name_among(name, self._tool_names)
                                 is None
                             ):
-                                # An invented name behind an example, or behind
-                                # a value that looks like one, is no call.
+                                # Behind an example, or behind a value that looks
+                                # like one, this can be a part of that value. It
+                                # stays in the thinking and is reported.
                                 block_verdict = "text"
                                 end = native_block_end(self._pending, 0)[0] or end
                         if block_verdict == "text":
@@ -46490,6 +46606,10 @@ def create_app(state: ServerState) -> FastAPI:
                                 if (
                                     extraction.status == "malformed_as_content"
                                     and extraction.cleaned_text
+                                    and not (
+                                        content_tool_translator is not None
+                                        and content_tool_translator.native_turn_read
+                                    )
                                     and (
                                         fallback_visible_text
                                         := _visible_malformed_tool_content(
@@ -47642,9 +47762,14 @@ def create_app(state: ServerState) -> FastAPI:
         else:
             reasoning_text = ""
             if extraction is not None and extraction.status == "malformed_as_content":
-                display_text = _visible_malformed_tool_content(
-                    extraction.cleaned_text,
-                    state.runtime.tokenizer,
+                # The strict reader gives text without calls: it is complete.
+                display_text = (
+                    extraction.cleaned_text
+                    if extraction.dropped_calls
+                    and extraction.dropped_reason != "left_in_reasoning"
+                    else _visible_malformed_tool_content(
+                        extraction.cleaned_text, state.runtime.tokenizer
+                    )
                 )
                 display_text = _strip_mtplx_internal_continuation_markers(display_text)
                 fallback_reason = extraction.malformed_reason or "malformed_tool_call"

@@ -811,6 +811,12 @@ def _function_body_is_blank(envelope: str) -> bool:
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
+# "<tool_call >" in front of a call: read as the tag without the space.
+_SPACED_OPENER_RE = re.compile(
+    r"<tool_call\s+>(?=\s*(?:<function[=\s]|\{))", re.IGNORECASE
+)
+
+
 def native_turn_text(text: str) -> str | None:
     """``text`` without its thinking blocks when it has a native call.
 
@@ -818,6 +824,10 @@ def native_turn_text(text: str) -> str | None:
     stands beside it. Only thinking in front of the call is removed:
     "<think>" in a value is part of the value.
     """
+    spaced = _SPACED_OPENER_RE.search(text)
+    if spaced is not None and not NATIVE_OPENER_RE.search(text[: spaced.end()]):
+        # The model that writes the space in its first call writes it in all.
+        text = _SPACED_OPENER_RE.sub("<tool_call>", text)
     while True:
         opener = NATIVE_OPENER_RE.search(text)
         if opener is None:
