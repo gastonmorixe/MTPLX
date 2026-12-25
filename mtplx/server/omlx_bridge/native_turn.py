@@ -19,6 +19,12 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any
 
+from mtplx.server.omlx_bridge.chat_markers import (
+    SPACED_OPENER_RE,
+    OriginalValues,
+    begins_line,
+)
+
 MARKUP_IN_VALUE = "markup_in_value"
 UNCLOSED = "unclosed"
 UNREADABLE = "unreadable_arguments"
@@ -61,6 +67,8 @@ _FUNCTION_RE = re.compile(
 )
 _JSON_NAME_RE = re.compile(r'"(?:name|tool|function|call)"\s*:\s*"([^"]+)"')
 _JSON_KEY_RE = re.compile(r'\{\s*"')
+# A string, and the ":" behind it when it is a key.
+_JSON_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"(\s*:)?', re.DOTALL)
 _PARAMETER_BEGIN_RE = re.compile(r"<parameter(?:=|\s+name=)", re.IGNORECASE)
 _FUNCTION_JSON_RE = re.compile(r'<function[^<>]*>\s*\{\s*"', re.IGNORECASE)
 _FUNCTION_CLOSE_RE = re.compile(r"\s*</function>", re.IGNORECASE)
@@ -92,10 +100,14 @@ _CALL_LAYOUT_RE = re.compile(
 )
 _CLOSER_RE = re.compile(r"</(?:parameter|function|tool_call)>", re.IGNORECASE)
 _ANY_OPENER_RE = re.compile(
-    r"^(<tool_call[ \t]+>)(?=[ \t]*\n\s*<function=[^<>\s]+\s*>)"
-    r"|<tool_call>\s*(?:<function[=\s>]|\{)",
-    re.IGNORECASE | re.MULTILINE,
+    r"<tool_call(\s+)?>\s*(?:<function[=\s>]|\{)", re.IGNORECASE
 )
+# What a stream holds can begin with a tag from the middle of a sentence.
+_SPACED_FIRST_RE = re.compile(
+    r"<tool_call[ \t]+>(?=[ \t]*\n\s*<function=[^<>\s]+\s*>)", re.IGNORECASE
+)
+# The tag with blanks in it, in front of a call.
+_SPACED_OPEN_RE = re.compile(r"<tool_call\s+>\s*(?=<function[=\s]|\{)", re.IGNORECASE)
 _NAMELESS_RE = re.compile(r"<tool_call>\s*<function>", re.IGNORECASE)
 
 # The begin of a real call in an other format: a name and its first argument,
@@ -192,8 +204,10 @@ class _Block:
     raw: Any
     can_be_cut: bool = False
     repaired: bool = False
-    # Where the values stand in the text, in order.
+    # Where the values stand in the text, in order, or the one JSON object.
     spans: list[tuple[int, int]] = field(default_factory=list)
+    # The JSON object is the call, not only its arguments.
+    json_call: bool = False
     # The call for the client. None: only this call is refused.
     call: tuple[str, dict[str, Any]] | None = None
 
@@ -240,6 +254,8 @@ class NativeTurn:
     # that takes one call per turn must know that this was not the first.
     lost_first: int = 0
     first_reason: str | None = None
+    # A sent value possibly lost its chat markers.
+    markers_lost: bool = False
 
 
 def _count_lost_first(
@@ -336,11 +352,21 @@ def _close_block(
     )
 
 
-def read_block(text: str, start: int) -> _Block | _Refusal:
-    """Read the block whose ``<tool_call>`` is at ``start``."""
-    opener = _OPEN_RE.match(text, start)
-    assert opener is not None
-    position = opener.end()
+def _inner(value: str) -> str:
+    """Without the one newline that the template writes on each side (#691)."""
+    value = value[:-1] if value.endswith("\n") else value
+    return value[1:] if value.startswith("\n") else value
+
+
+def read_block(
+    text: str, start: int, position: int | None = None
+) -> _Block | _Refusal:
+    """Read the block whose ``<tool_call>`` is at ``start``. ``position`` is
+    the end of an opener that is not exactly this tag."""
+    if position is None:
+        opener = _OPEN_RE.match(text, start)
+        assert opener is not None
+        position = opener.end()
     if text.startswith("{", position):
         read = _read_json(text, position)
         if read is None:
@@ -360,7 +386,7 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
             return _Refusal(
                 start, UNRECOGNIZED, "unsupported tool_call payload format"
             )
-        block = _Block(start, end, *call, spans=[(position + 1, end - 1)])
+        block = _Block(start, end, *call, spans=[(position, end)], json_call=True)
         return _close_block(text, block, needs_function=False)
 
     function = _FUNCTION_RE.match(text, position)
@@ -389,7 +415,7 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
                 at_end=not closed,
             )
         value, end = read
-        block = _Block(start, end, name, value, spans=[(position + 1, end - 1)])
+        block = _Block(start, end, name, value, spans=[(position, end)])
         return _close_block(text, block, needs_function=True)
 
     if function.group(1):
@@ -426,9 +452,7 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
         value = text[value_start:value_end]
         if not _has_one_reading(value):
             return _Refusal(start, MARKUP_IN_VALUE, "tool-call markup in a value")
-        # Exactly the one newline that the template writes on each side (#691).
-        value = value[:-1] if value.endswith("\n") else value
-        value = value[1:] if value.startswith("\n") else value
+        value = _inner(value)
         if any(key == other for other, _ in pairs):
             return _Refusal(start, MARKUP_IN_VALUE, "a parameter is written twice")
         pairs.append((key, value))
@@ -473,51 +497,80 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
     return block
 
 
-def remove_outside_values(
-    text: str, marker: re.Pattern[str], *, complete: bool = True
-) -> str:
-    """``text`` without ``marker``, but the values of its calls keep theirs.
+def _original_json(
+    block: _Block, text: str, values: OriginalValues
+) -> dict[str, Any] | None:
+    """The JSON object of ``block`` with the markers back in its strings."""
+    start, end = block.spans[0]
+    parts, position, changed = [], start, False
+    for string in _JSON_STRING_RE.finditer(text, start, end):
+        original = None if string[1] else values.original(
+            string.start() + 1, string.end() - 1
+        )
+        if original is not None:
+            parts.extend((text[position : string.start() + 1], original))
+            position, changed = string.end() - 1, True
+    if not changed:
+        return None
+    read = _read_json("".join((*parts, text[position:end])), 0)
+    if read is None:
+        values.lost = True
+        return None
+    if not block.json_call:
+        return read[0]
+    call = _json_call(read[0])
+    return None if call is None else call[1]
 
-    A chat marker in a value is text of a file. The calls are read without the
-    markers, so a marker never decides where a call or a value ends.
-    ``complete`` is False while more text can come: an open block then stays
-    as it is, because its values are not known."""
-    if marker.search(text) is None or NATIVE_OPENER_RE.search(text) is None:
-        return marker.sub("", text)
-    text = without_spaced_openers(text)
-    # (where the marker stood in the text without markers, the marker)
-    parts, markers, position, length = [], [], 0, 0
-    for found in marker.finditer(text):
-        parts.append(text[position : found.start()])
-        length += found.start() - position
-        markers.append((length, found.group()))
-        position = found.end()
-    plain = "".join((*parts, text[position:]))
 
-    spans: list[tuple[int, int]] = []
-    position = 0
-    while (opener := NATIVE_OPENER_RE.search(plain, position)) is not None:
-        block = read_block(plain, opener.start())
-        whole = isinstance(block, _Block)
-        if not complete and (block.repaired if whole else block.at_end):
-            spans.append((opener.start(), len(plain)))
-            break
-        if whole:
-            spans.extend(block.spans)
-            position = block.end
-        elif block.at_end:
-            break
+def _original_arguments(
+    block: _Block,
+    text: str,
+    convert: Convert,
+    values: OriginalValues,
+    arguments: dict[str, Any],
+    mismatch: str | None,
+) -> dict[str, Any]:
+    """``arguments`` with the chat markers that the values had.
+
+    The call was accepted without them. A value that agrees with its type only
+    without its markers stays without them."""
+
+    def read(raw: Any) -> dict[str, Any] | None:
+        try:
+            _, found, problem = convert(block.name, raw)
+        except TwoReadings:
+            return None
+        same = problem == mismatch and found.keys() == arguments.keys()
+        return found if same else None
+
+    if isinstance(block.raw, dict):
+        raw = _original_json(block, text, values)
+        if raw is None:
+            return arguments
+        found = read(raw)
+        values.lost = values.lost or found is None
+        return arguments if found is None else found
+    marked = {
+        index: _inner(original)
+        for index, span in enumerate(block.spans)
+        if (original := values.original(*span)) is not None
+    }
+    if not marked:
+        return arguments
+    pairs = list(block.raw)
+    for index, value in marked.items():
+        pairs[index] = (pairs[index][0], value)
+    if (found := read(pairs)) is not None:
+        return found
+    pairs = list(block.raw)
+    for index, value in marked.items():
+        plain, pairs[index] = pairs[index], (pairs[index][0], value)
+        if (found := read(pairs)) is None:
+            pairs[index] = plain
+            values.lost = True
         else:
-            position = opener.end()
-
-    parts, position, index = [], 0, 0
-    for at, found in markers:
-        while index < len(spans) and spans[index][1] < at:
-            index += 1
-        if index < len(spans) and spans[index][0] <= at:
-            parts.extend((plain[position:at], found))
-            position = at
-    return "".join((*parts, plain[position:]))
+            arguments = found
+    return arguments
 
 
 def native_block_end(text: str, start: int) -> tuple[int | None, bool]:
@@ -587,6 +640,22 @@ def _has_orphan_closer(text: str) -> bool:
 def _without_inline_code(text: str) -> str:
     """``text`` with spaces for its inline code: each index stays the same."""
     return _INLINE_CODE_RE.sub(lambda code: " " * len(code.group()), text)
+
+
+def _without_code(text: str) -> str:
+    """``text`` without its inline code and its closed code fences. A fence
+    that does not close hides nothing."""
+    lines = text.splitlines(keepends=True)
+    opened = None
+    for index, line in enumerate(lines):
+        mark = line.strip()
+        if opened is None:
+            if mark.startswith("```") and "`" not in mark.lstrip("`"):
+                opened = index
+        elif mark.startswith("```") and not mark.strip("`"):
+            lines[opened : index + 1] = [""] * (index + 1 - opened)
+            opened = None
+    return _without_inline_code("".join(lines))
 
 
 def _other_call_end(text: str, call: re.Match[str]) -> int | None:
@@ -684,6 +753,20 @@ def _find_first_call(
     return (None if first is None else first.start()), others, None
 
 
+def _spaced_calls(prose: str, text: str, end: int) -> list[tuple[int, int]]:
+    """Where the complete calls behind a ``<tool_call >`` in a sentence stand,
+    from the begin of the text to ``end``. Such a call is not sent."""
+    found: list[tuple[int, int]] = []
+    position = 0
+    while (tag := _SPACED_OPEN_RE.search(prose, position, end)) is not None:
+        block = read_block(text, tag.start(), tag.end())
+        position = tag.end()
+        if isinstance(block, _Block) and not block.repaired:
+            found.append((tag.start(), block.end))
+            position = block.end
+    return found
+
+
 def _count_calls(text: str, position: int) -> tuple[int, bool]:
     """(calls begun from ``position`` on, whether that is only a minimum)."""
     count = 0
@@ -720,6 +803,7 @@ def read_native_turn(
     repair_unclosed: bool = True,
     names: Collection[str] = (),
     thinking: bool = True,
+    values: OriginalValues | None = None,
 ) -> NativeTurn:
     """Read ``text`` from its first native opener to the end of the turn.
 
@@ -727,6 +811,8 @@ def read_native_turn(
     model ended the turn (a stop string, the token limit, a cancel): no call
     from the first one with a value on is then sent. ``names``: the tools of
     the request. A call in an other format is never sent, only reported.
+    ``values`` gives the chat markers back that ``text`` does not have: they
+    change no decision, only the arguments of a sent call.
     """
     if NATIVE_OPENER_RE.search(text) is None:
         return NativeTurn(before=text)
@@ -739,6 +825,15 @@ def read_native_turn(
     prose = _without_inline_code(text[:begin])
     for start, end in others:
         prose = prose[:start] + " " * (end - start) + prose[end:]
+    for start, end in _spaced_calls(prose, text, begin):
+        if end > begin:
+            # The first opener stands in a value of this call.
+            begin, prose = start, prose[:start]
+            refusal = _Refusal(start, OTHER_FORMAT, "a call with a blank in its tag")
+            break
+        others.append((start, end))
+        prose = prose[:start] + " " * (end - start) + prose[end:]
+    others.sort()
     if (broken := _OPEN_RE.search(prose)) and _CLOSE_TAG_RE.search(
         prose, broken.end()
     ):
@@ -787,7 +882,7 @@ def read_native_turn(
             elif (
                 blocks
                 and blocks[-1].names_a_tag()
-                and _NATIVE_TAG_RE.search(_without_inline_code(gap))
+                and _NATIVE_TAG_RE.search(_without_code(gap))
             ):
                 # The value names a tag and a lone tag stands behind the call:
                 # the three closing tags were possibly text of that value.
@@ -828,6 +923,11 @@ def read_native_turn(
             # Only this call is refused: its end is clear.
             turn.reason, turn.detail = WRONG_TYPE, mismatch
             continue
+        if values is not None:
+            arguments = _original_arguments(
+                block, text, convert, values, arguments, mismatch
+            )
+            turn.markers_lost = values.lost
         block.call = (name, arguments)
         turn.mismatch = turn.mismatch or mismatch
 
@@ -1049,16 +1149,25 @@ def no_open_value(text: str, start: int, end: int) -> bool:
 def without_spaced_openers(text: str) -> str:
     """``<tool_call >`` as ``<tool_call>``, only where it begins a line and a
     call that can be read. A tag in a value or in prose does not change."""
+    if _SPACED_OPEN_RE.search(text) is None:
+        return text
     position = 0
     while (opener := _ANY_OPENER_RE.search(text, position)) is not None:
         start = opener.start()
         spaced = opener.group(1) is not None
-        plain = f"{text[:start]}<tool_call>{text[opener.end(1):]}" if spaced else text
+        if spaced and not (
+            begins_line(text, start) and SPACED_OPENER_RE.match(text, start)
+            if start
+            else _SPACED_FIRST_RE.match(text)
+        ):
+            position = start + len("<tool_call")
+            continue
+        plain = text[: opener.start(1)] + text[opener.end(1) :] if spaced else text
         block = read_block(plain, start)
         if isinstance(block, _Block):
             text, position = plain, block.end
         elif spaced:
-            position = opener.end()
+            position = start + len("<tool_call")
         else:
             break  # The rest can be the inside of a value.
     return text

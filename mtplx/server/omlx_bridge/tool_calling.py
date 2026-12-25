@@ -18,6 +18,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from mtplx.server.omlx_bridge.chat_markers import ChatMarkers, OriginalValues
 from mtplx.server.omlx_bridge.native_turn import (
     NATIVE_OPENER_RE,
     Convert,
@@ -144,6 +145,8 @@ class ToolCallExtraction:
     dropped_first_reason: str | None = None
     # Whole native calls of a declared tool that stayed in the thinking.
     left_in_reasoning: int = 0
+    # A sent value possibly lost its chat markers.
+    markers_lost: bool = False
 
 
 def dump_tool_arguments(arguments: dict[str, Any]) -> str:
@@ -834,6 +837,23 @@ def native_turn_text(text: str) -> str | None:
         text = text[: think.start()] + text[think.end() :]
 
 
+def original_values(
+    markers: ChatMarkers | None, text: str, native: str, *, complete: bool = True
+) -> OriginalValues | None:
+    """The chat markers of the values in ``native``, for the strict reader.
+    It is ``text`` without the thinking in front of the first call."""
+    if markers is None:
+        return None
+    opener = NATIVE_OPENER_RE.search(text)
+    first = len(text) if opener is None else opener.start()
+    front = len(text) - len(native)
+    call = NATIVE_OPENER_RE.search(native)
+    # The proof for each position: from the first tag on, both texts are equal.
+    if call is None or not text.endswith(native[call.start() + len("<tool_call>") :]):
+        front = None
+    return markers.values(text, first, front, complete=complete)
+
+
 def _convert_native_call(tools: list[dict[str, Any]] | None) -> Convert:
     def convert(name: str, raw: Any) -> tuple[str, dict[str, Any], str | None]:
         if isinstance(raw, dict):
@@ -873,6 +893,7 @@ def parse_tool_calls(
     model_ended: bool = True,
     repair_unclosed: bool = True,
     thinking: bool = True,
+    markers: ChatMarkers | None = None,
 ) -> ToolCallExtraction:
     native = native_turn_text(text or "")
     if native is not None:
@@ -885,6 +906,7 @@ def parse_tool_calls(
             repair_unclosed=repair_unclosed,
             names=_allowed_tool_names(tools),
             thinking=thinking,
+            values=original_values(markers, text, native),
         )
         return ToolCallExtraction(
             cleaned_text=(turn.before + turn.after).strip(),
@@ -910,6 +932,7 @@ def parse_tool_calls(
             dropped_declared=turn.declared,
             dropped_first=turn.lost_first,
             dropped_first_reason=turn.first_reason,
+            markers_lost=turn.markers_lost,
         )
 
     cleaned_text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL)
@@ -1135,6 +1158,7 @@ def extract_tool_calls_with_thinking(
     thinking_is_text: bool = False,
     thinking_closed: bool = False,
     thinking: bool = True,
+    markers: ChatMarkers | None = None,
 ) -> ToolCallExtraction:
     """``thinking_is_text``: the splitter already moved each native call that
     begins in the thinking into ``regular_content``. ``thinking_closed``:
@@ -1144,6 +1168,7 @@ def extract_tool_calls_with_thinking(
         "model_ended": model_ended,
         "repair_unclosed": repair_unclosed,
         "thinking": thinking,
+        "markers": markers,
     }
     result = parse_tool_calls(regular_content, tokenizer, tools, **options)
     cleaned_thinking = sanitize_tool_call_markup(thinking_content, tokenizer)
@@ -1215,6 +1240,7 @@ def extract_tool_calls_with_thinking(
         dropped_first_reason=first.dropped_first_reason
         or ("left_in_reasoning" if lost_first else None),
         left_in_reasoning=left,
+        markers_lost=first.markers_lost,
     )
 
 

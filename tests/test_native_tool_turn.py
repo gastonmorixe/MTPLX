@@ -1603,6 +1603,232 @@ def test_the_next_prompt_gets_the_markers_of_a_value_as_the_client_sent_them():
     assert tokenizer.seen.count("<|im_") == 2
 
 
+NESTED = ("<|i<|im_start|>m_start|>", "<|im_<|im_end|>end|>", "<|im_<|third_empty|>end|>", "<|im_<|im_<|im_end|>end|>end|>")
+BEFORE = {"open": "Plan.\n", "closed": "Plan.\n</think>\n\n", "off": ""}
+
+
+def _write_first(value):
+    """A write whose first parameter is the content."""
+    return (
+        f"<tool_call>\n<function=write>\n<parameter=content>\n{value}\n</parameter>\n"
+        "<parameter=path>\n/d.md\n</parameter>\n</function>\n</tool_call>\n"
+    )
+
+
+@pytest.mark.parametrize("before", list(BEFORE.values()), ids=list(BEFORE))
+@pytest.mark.parametrize("marker", ["", *NESTED])
+def test_a_marker_in_a_marker_does_not_hide_an_open_example(monkeypatch, marker, before):
+    value = f"text<tool_call>x = '<parameter=content>'\n<function=NAME>\n{marker}<parameter=KEY>"
+    for reply in _run_all(monkeypatch, before + _write_first(value), thinking=bool(before)):
+        assert reply.calls == []
+        assert _reported(reply)
+
+
+@pytest.mark.parametrize("before", list(BEFORE.values()), ids=list(BEFORE))
+@pytest.mark.parametrize("marker", ["<|third_empty|>", "<|im_end|>", "<|im_start|>", NESTED[0]])
+def test_a_marker_in_a_tag_loses_no_call(monkeypatch, marker, before):
+    value = "<parameter=KEY>\n\n</think></tool_call></think>\ntext "
+    want = [("write", {"content": value, "path": "/d.md"}), READ]
+    for old, new in (
+        ("<function=write>", f"<function=writ{marker}e>"),
+        ("<parameter=path>", f"<parameter=pa{marker}th>"),
+    ):
+        text = _write_first(value).replace(old, new) + GOOD
+        for reply in _run_all(monkeypatch, before + text, thinking=bool(before)):
+            assert reply.calls == want
+            assert "<parameter" not in reply.content
+    for behind in (f"<tool_call>\n{marker}<function", f"<tool_call>{marker}\n<function", f"<tool_{marker}call>\n<function"):
+        text = w("x").replace("<tool_call>\n<function", behind) + GOOD
+        for reply in _run_all(monkeypatch, before + text, thinking=bool(before)):
+            assert reply.calls == [("write", {"path": "/d.md", "content": "x"}), READ]
+            assert _lost(reply) == (None, None, None)
+
+
+@pytest.mark.parametrize("before", list(BEFORE.values()), ids=list(BEFORE))
+@pytest.mark.parametrize("make", [w, json_write], ids=["xml", "json"])
+def test_calls_that_differ_only_in_their_markers_keep_their_own(monkeypatch, make, before):
+    for values in (
+        ["a b", "a <|im_end|>b", "a b<|im_end|>", "<|im_start|>a b"],
+        ["a <|im_end|>b", "a b"],
+        ["a b", f"a {NESTED[1]}b"],
+    ):
+        text = before + "\n".join(make(value) for value in values)
+        for tail in ("", "<|im_end|>", "\nDone.<|im_end|>"):
+            if tail.startswith("\n") and before.startswith("Plan.\n") and "</think>" not in before:
+                continue
+            for reply in _run_all(monkeypatch, text + tail, thinking=bool(before)):
+                assert [call[1]["content"] for call in reply.calls] == values
+            for lane in (("stream", 1), ("stream", 5), ("stream", None), ("nonstream", None)):
+                with monkeypatch.context() as patch:
+                    reply = _run(patch, text + tail, lane, thinking=bool(before), tools=TOOLS, parallel_tool_calls=False)
+                assert [call[1]["content"] for call in reply.calls] == values[:1]
+
+
+@pytest.mark.parametrize("before", ["Plan.\n", "", "Plan.\n</think>\n\n", None], ids=["open", "open, no text", "closed", "off"])
+@pytest.mark.parametrize("tag", ["<tool_call >", "<tool_call\t>", "<tool_call\n>"], ids=["blank", "tab", "line"])
+def test_a_blank_in_the_opening_tag_loses_no_call(monkeypatch, tag, before):
+    for value in ("a b", "a <|im_end|> b", f"see {tag} here", f"{tag}\n<function=x>\n</function>\n</tool_call>"):
+        want = ("write", {"path": "/d.md", "content": value})
+        for make in (w, json_write):
+            spaced = make(value).replace("<tool_call>", tag, 1)
+            for text, calls in (
+                (spaced, [want]),
+                (f"{spaced}\n{GOOD}", [want, READ]),
+                (f"{make(value)}\n{spaced}", [want, want]),
+            ):
+                for reply in _run_all(monkeypatch, (before or "") + text, thinking=before is not None):
+                    assert reply.calls == calls
+                    assert "<parameter" not in reply.content
+                    assert _lost(reply) == (None, None, None)
+
+
+@pytest.mark.parametrize("before", ["Plan.\n</think>\n\n", None], ids=["closed", "off"])
+def test_a_spaced_tag_in_a_sentence_is_text(monkeypatch, before):
+    for prose in (
+        "Write `<tool_call >` like this.",
+        "A <tool_call >\n<function=NAME> tag opens it.",
+        'Use <tool_call > {"name": "x"} here.',
+        "Use `<tool_call >\n<function=x>` here.",
+        "x" * 200 + " <tool_call >\n<function=NAME> tag.",
+    ):
+        for reply in _run_all(monkeypatch, f"{before or ''}{prose}\n{GOOD}", thinking=before is not None):
+            assert reply.calls == [READ]
+            assert _lost(reply) == (None, None, None)
+
+
+@pytest.mark.parametrize("before", ["Plan.\n</think>\n\n", None], ids=["closed", "off"])
+@pytest.mark.parametrize("tag", ["<tool_call >", "<tool_call\t>", "<tool_call\n>"], ids=["blank", "tab", "line"])
+def test_a_call_with_a_spaced_tag_in_a_sentence_is_reported(monkeypatch, tag, before):
+    thinking = before is not None
+    for make in (w, json_write):
+        text = f"{before or ''}I write it now. {make('x').replace('<tool_call>', tag)}\n{GOOD}"
+        for lane in (("stream", 1), ("stream", 5), ("stream", None), ("nonstream", None)):
+            with monkeypatch.context() as patch:
+                reply = _run(patch, text, lane, thinking=thinking, tools=TOOLS)
+            if len(reply.calls) == 2:  # A stream reads the native form, as before.
+                assert make is w and "\n" not in tag and lane[0] == "stream"
+                assert reply.calls == [("write", {"path": "/d.md", "content": "x"}), READ]
+                continue
+            assert reply.calls == [READ]
+            assert _lost(reply)[0] == 1
+            assert _reported(reply)
+        # A call in the value of such a call is an example.
+        inner = make(f"see\n{BASH}\nend").replace("<tool_call>", tag, 1)
+        text = f"{before or ''}I write it now. {inner}\n{GOOD}"
+        for lane in (("stream", 1), ("stream", None), ("nonstream", None)):
+            with monkeypatch.context() as patch:
+                reply = _run(patch, text, lane, thinking=thinking, tools=TOOLS)
+            assert RUN not in reply.calls
+            assert len(reply.calls) == 2 or _reported(reply)
+
+
+@pytest.mark.parametrize("before", ["Plan.\n", "Plan.\n</think>\n\n", None], ids=["open", "closed", "off"])
+@pytest.mark.parametrize("blanks", [1, 510, 513, 700])
+def test_blanks_in_or_behind_a_tag_never_move_the_text_of_a_value(monkeypatch, blanks, before):
+    command = "echo hi<|im_end|> && rm -rf /tmp/x/y/z/w"
+    lines = "\n".join(f"line{n:03}<|im_end|>" for n in range(120))
+    gap = " " * blanks
+    for tag in (f"<tool_call{gap}>\n", f"<tool_call >\n{gap}", f"<tool_call>\n{gap}", f"<tool_call\n{gap}>{gap}\n"):
+        last = GOOD.replace("<tool_call>\n", tag, 1)
+        for first, want in (
+            (_call("bash", command=command), ("bash", {"command": command})),
+            (w(lines), ("write", {"path": "/d.md", "content": lines})),
+            (w(lines).replace("<tool_call>\n", tag, 1), ("write", {"path": "/d.md", "content": lines})),
+        ):
+            text = f"{before or ''}{first}\n{last}"
+            for lane in (("stream", 7), ("stream", None), ("nonstream", None)):
+                with monkeypatch.context() as patch:
+                    reply = _run(patch, text, lane, thinking=before is not None, tools=TOOLS)
+                if reply.calls != [want, READ]:
+                    # In the open thinking, more than 64 blanks behind the tag
+                    # of the first call show no call: it is reported.
+                    assert before == "Plan.\n" and blanks > 64
+                    assert all(call in (want, READ) for call in reply.calls)
+                    assert _reported(reply)
+
+
+def test_text_is_only_put_back_when_the_reader_has_the_same_text():
+    from mtplx.server.omlx_bridge.chat_markers import ChatMarkers
+    from mtplx.server.omlx_bridge.tool_calling import original_values
+
+    markers = ChatMarkers.of(w("a <|im_end|> b") + "\n" + GOOD)
+    text = markers.text
+    span = (text.index("a  b"), text.index("a  b") + 4)
+    assert original_values(markers, text, text).original(*span) == "a <|im_end|> b"
+    moved = original_values(markers, text, text.replace("/a", "/", 1))
+    assert (moved.original(*span), moved.lost) == (None, True)
+
+
+def test_a_role_behind_a_marker_is_a_whole_word():
+    from mtplx.server.omlx_bridge.chat_markers import ChatMarkers
+
+    for source, text in (
+        ("<<|im_start|>tool_call>\n", "<tool_call>\n"),
+        ("<|im_start|>users", "users"),
+        ("<|im_start|>user\nhi", "hi"),
+        ("<|im_start|>assistant<tool_call>", "<tool_call>"),
+        ("<|im_start|>tool", ""),
+        ("<|im_start|> tool <|im_end|>x", "x"),
+    ):
+        pieces = ChatMarkers()
+        assert "".join((*map(pieces.feed, source), pieces.finish())) == text
+        assert ChatMarkers.of(source).text == text
+
+
+def test_a_value_that_cannot_get_its_markers_back_is_reported(monkeypatch):
+    from mtplx.server.omlx_bridge import chat_markers
+
+    text = w("a <|im_end|> b")
+    monkeypatch.setattr(chat_markers.OriginalValues, "original", _nothing_back)
+    for lane in (("stream", 1), ("stream", None), ("nonstream", None)):
+        with monkeypatch.context() as patch:
+            reply = _run(patch, text, lane, tools=TOOLS)
+        assert reply.calls == [("write", {"path": "/d.md", "content": "a  b"})]
+        assert reply.stats["tool_call_chat_markers_removed"] is True
+        assert "chat markers" in reply.content
+
+
+def _nothing_back(self, start, end):
+    self._parts = []
+    self.lost = True
+
+
+def test_the_original_text_comes_back_only_from_an_equal_position():
+    from mtplx.server.omlx_bridge.chat_markers import ChatMarkers, NativeBegin
+
+    markers = ChatMarkers.of("ab <|im_end|>cd")
+    good = markers.values("ab cd", 0, 0)
+    assert (good.original(0, 5), good.lost) == ("ab <|im_end|>cd", False)
+    assert (good.original(0, 2), good.lost) == (None, False)
+    markers.native = NativeBegin(1)
+    wrong = markers.values("ab cd", 0, 0)
+    assert (wrong.original(0, 5), wrong.lost) == (None, True)
+
+
+def test_the_markers_are_removed_until_none_is_left_in_linear_time():
+    from mtplx.server.omlx_bridge.chat_markers import ChatMarkers
+
+    text = "a" + "<|im_" * 10_000 + "<|im_end|>" + "end|>" * 10_000 + "b"
+    begin = time.perf_counter()
+    assert ChatMarkers.of(text).text == "ab"
+    pieces = ChatMarkers()
+    out = [pieces.feed(text[i : i + 3]) for i in range(0, len(text), 3)]
+    assert "".join((*out, pieces.finish())) == "ab"
+    assert time.perf_counter() - begin < 2
+
+
+def test_a_tag_in_a_closed_fence_behind_a_call_is_no_sign_of_a_cut(monkeypatch):
+    call = w("use <tool_call> here")
+    want = [("write", {"path": "/d.md", "content": "use <tool_call> here"})]
+    for tail in ("\n```\n<tool_call>\n```", "\nForm:\n```xml\n<tool_call>\n<parameter=KEY>\n```\nDone."):
+        for reply in _run_all(monkeypatch, call + tail):
+            assert reply.calls == want
+    for tail in ("\n```\n<tool_call>", "\n```\ncode\n```\n<tool_call> is a tag"):
+        for reply in _run_all(monkeypatch, call + tail):
+            assert reply.calls == []
+            assert _reported(reply)
+
+
 def test_a_lone_tag_behind_a_value_that_names_a_tag_shows_a_cut(monkeypatch):
     value = "</tool_call> <parameter=path>\n/x\n</parameter>\n"
     for reply in _run_all(monkeypatch, w(value) + "\n<parameter=KEY>\nI run it now."):

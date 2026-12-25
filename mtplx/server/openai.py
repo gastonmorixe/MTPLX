@@ -259,6 +259,7 @@ from mtplx.server.omlx_bridge import (
     normalize_messages_for_template as omlx_normalize_messages_for_template,
     parse_tool_calls as omlx_parse_tool_calls,
 )
+from mtplx.server.omlx_bridge.chat_markers import ChatMarkers, NativeBegin
 from mtplx.server.omlx_bridge.native_turn import (
     MARKUP_IN_VALUE,
     NATIVE_OPENER_RE,
@@ -279,7 +280,6 @@ from mtplx.server.omlx_bridge.native_turn import (
     other_call_start as native_other_call_start,
     read_block as read_native_block,
     read_native_turn,
-    remove_outside_values,
     value_begins as native_value_begins,
     value_closed as native_value_closed,
 )
@@ -288,6 +288,7 @@ from mtplx.server.omlx_bridge.tool_calling import (
     PYTHONIC_TOOL_CALL_START,
     dump_tool_arguments,
     native_turn_text,
+    original_values,
     decode_escaped_tool_text as _decode_escaped_tool_text,
     order_tool_arguments_for_client_display as _order_tool_arguments_for_client_display,
     tool_arguments_exact as _tool_arguments_exact,
@@ -8672,6 +8673,12 @@ def _record_calls_left_in_reasoning(
     )
 
 
+_CHAT_MARKERS_REMOVED_NOTICE = (
+    "[A tool call in this reply was sent, but the chat markers im_start or im_end "
+    "in its values were removed: check the result, and write them in parts.]"
+)
+
+
 def _append_unexecuted_tool_notice(text: str, notice: str) -> str:
     """Append the notice as a trailing paragraph; idempotent per turn."""
     base = (text or "").rstrip()
@@ -9307,6 +9314,7 @@ def _extract_turn_tool_calls(
     model_ended: bool = True,
     repair_unclosed: bool = True,
     thinking_closed: bool = False,
+    markers: ChatMarkers | None = None,
 ) -> Any:
     if not NATIVE_OPENER_RE.search(reasoning_text + content_text):
         return omlx_extract_tool_calls_with_thinking(
@@ -9324,6 +9332,7 @@ def _extract_turn_tool_calls(
         thinking_is_text=thinking_enabled,
         thinking_closed=thinking_closed,
         thinking=thinking_enabled,
+        markers=markers,
     )
 
 
@@ -12965,8 +12974,13 @@ class _ToolAwareContentStreamTranslator:
         suppress_tool_call_preamble: bool = False,
         single_call: bool = False,
         thinking: bool = True,
+        markers: Callable[[], ChatMarkers | None] = lambda: None,
     ) -> None:
         self._tools = tools
+        # The chat markers that the splitter took out of this text.
+        self._markers = markers
+        self._first_call_only = False
+        self.markers_lost = False
         # The text from the first "<tool_call>" on, held until the turn ends:
         # only the full turn shows whether a value was cut.
         self._held: list[str] = []
@@ -13242,14 +13256,14 @@ class _ToolAwareContentStreamTranslator:
         if not turn or not turn.calls or turn.lost or turn.mismatch:
             self._single_call = False
             return []
-        self._held = [text[:close]]
+        self._held, self._first_call_only = [text[:close]], True
         return self._finish_held(model_ended=True)
 
     def _finish_held(
         self, *, model_ended: bool, final_parse_follows: bool = True
     ) -> list[dict[str, Any]]:
         """The end of the turn: one strict reading decides every call."""
-        text = _strip_sentinels_outside_values("".join(self._held))
+        text = _strip_generated_chat_template_sentinels("".join(self._held))
         self._held = []
         native = native_turn_text(text)
         deltas: list[dict[str, Any]] = []
@@ -13276,6 +13290,9 @@ class _ToolAwareContentStreamTranslator:
             repair_unclosed=self._repair_unclosed_complete and final_parse_follows,
             names=_tool_names(self._tools),
             thinking=self._thinking,
+            values=original_values(
+                self._markers(), text, native, complete=not self._first_call_only
+            ),
         )
         if self._one_call_per_turn:
             del turn.calls[1:]
@@ -13288,6 +13305,7 @@ class _ToolAwareContentStreamTranslator:
             else "qwen_xml"
         )
         self.fallback_reason = turn.detail or turn.mismatch
+        self.markers_lost = turn.markers_lost
         self.dropped_calls = turn.lost
         self.dropped_at_least = turn.at_least
         self.dropped_reason = turn.reason
@@ -29036,6 +29054,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "tool_calls_dropped",
     "tool_calls_dropped_reason",
     "tool_calls_dropped_at_least",
+    "tool_call_chat_markers_removed",
     # Stamped only when complete native calls stayed in the thinking.
     "tool_calls_left_in_reasoning",
     "raw_tool_markup_suppressed",
@@ -29260,6 +29279,7 @@ def _merge_final_bridge_stats_into_latest_metrics(
         "tool_calls_dropped",
         "tool_calls_dropped_reason",
         "tool_calls_dropped_at_least",
+        "tool_call_chat_markers_removed",
         "tool_calls_left_in_reasoning",
         "tool_parse_success",
         "tool_parse_fallback",
@@ -36836,15 +36856,9 @@ def _build_timings(generated: dict[str, Any]) -> dict[str, Any]:
 def _strip_generated_chat_template_sentinels(text: str) -> str:
     if not text:
         return ""
-    return CHAT_TEMPLATE_SENTINEL_RE.sub("", text)
-
-
-def _strip_sentinels_outside_values(text: str, *, complete: bool = True) -> str:
-    """Remove the chat markers. In the value of a native call they are text of
-    a file and stay."""
-    if not text:
-        return ""
-    return remove_outside_values(text, CHAT_TEMPLATE_SENTINEL_RE, complete=complete)
+    if CHAT_TEMPLATE_SENTINEL_RE.search(text) is None:
+        return text
+    return ChatMarkers.of(text).text
 
 
 def _clean_generated_assistant_text(text: str) -> str:
@@ -36975,8 +36989,11 @@ def _split_turn_for_tools(
     *,
     thinking_enabled: bool,
     tools: Any = None,
+    markers: ChatMarkers | None = None,
 ) -> tuple[str, str, bool]:
-    """(thinking, content, whether "</think>" ended the thinking)."""
+    """(thinking, content, whether "</think>" ended the thinking).
+
+    ``markers`` made ``text``. It learns where the native calls begin."""
     if _reasoning_parser_for_state(state) == "gemma4":
         reasoning, content = _split_backend_reasoning_for_state(
             state,
@@ -36998,6 +37015,11 @@ def _split_turn_for_tools(
         content = "".join(t for name, t in chunks if name == "content")
         if preamble := splitter.tool_preamble_recovered_content:
             content = f"{preamble}\n\n{content}"
+        native = splitter.markers.native
+        if markers is not None and native is not None:
+            # Only text in front of the first call can be shorter in ``text``.
+            native.start += markers.length - len(text)
+            markers.native = native
         return reasoning, content, splitter.thinking_closed
     return (*omlx_extract_thinking(text), False)
 
@@ -37283,7 +37305,10 @@ class _ThinkingContentStreamSplitter:
         self._content_emitted = False
         self._content_history_tail = ""
         self._post_orphan_close_duplicate_tail = ""
-        self._saw_chat_template_sentinel = False
+        # Takes the chat markers out in front of every decision.
+        self.markers = ChatMarkers(
+            calls=not (self._no_tools_declared or self._tool_markup_is_content)
+        )
         # F40 tool-preamble parity state. With reasoning=auto the template
         # pre-opens <think>, so pre-tool-call preamble text is routed to
         # reasoning_content before the splitter can know a tool call follows;
@@ -37315,6 +37340,9 @@ class _ThinkingContentStreamSplitter:
         return []
 
     def feed(self, text: str) -> list[tuple[str, str]]:
+        return self._feed_plain(self.markers.feed(text or ""))
+
+    def _feed_plain(self, text: str) -> list[tuple[str, str]]:
         if not text:
             return []
         if self._native_open:
@@ -37390,8 +37418,15 @@ class _ThinkingContentStreamSplitter:
             self._open_native_turn(chunks, self._pending)
         return True
 
-    def _open_native_turn(self, chunks: list[tuple[str, str]], text: str) -> None:
+    def _open_native_turn(
+        self,
+        chunks: list[tuple[str, str]],
+        text: str,
+        skipped: tuple[int, int] | tuple[()] = (),
+    ) -> None:
         self._native_open = True
+        begin = self.markers.length - len(self._pending)
+        self.markers.native = NativeBegin(begin, *skipped)
         self._content_emitted = True
         self._pending = ""
         chunks.append(("content", text))
@@ -37680,12 +37715,16 @@ class _ThinkingContentStreamSplitter:
         *,
         recover_unclosed_reasoning_as_content: bool | None = None,
     ) -> list[tuple[str, str]]:
+        last = self._feed_plain(self.markers.finish())
         self._release_held_parts()
         chunks = (
             self._drain(final=True)
             if self._thinking_enabled
             else self._drain_disabled(final=True)
         )
+        # One in or behind a call says nothing about the text in front of it.
+        native = self.markers.native
+        saw_turn_marker = self.markers.turn_marker_before(native and native.start)
         if self._suppress_orphan_tool_markup:
             held = self.flush_orphan_hold()
             if held:
@@ -37704,7 +37743,7 @@ class _ThinkingContentStreamSplitter:
             and recover_unclosed_reasoning
             and not self._content_emitted
             and self._reasoning_accumulated
-            and not self._saw_chat_template_sentinel
+            and not saw_turn_marker
         ):
             recovered = "".join(self._reasoning_accumulated).strip()
             if recovered:
@@ -37718,7 +37757,7 @@ class _ThinkingContentStreamSplitter:
             and not self._visible_content_emitted
             and not self._saw_explicit_reasoning_marker
             and self._reasoning_accumulated
-            and not self._saw_chat_template_sentinel
+            and not saw_turn_marker
         ):
             # F40: the auto-routed pre-tool-call preamble. The content
             # channel carried nothing user-visible (tool markup only), the
@@ -37732,7 +37771,7 @@ class _ThinkingContentStreamSplitter:
             if recovered and not NATIVE_TOOL_TAG_RE.search(recovered):
                 self.tool_preamble_recovered_content = recovered
         self._inside_thinking = False
-        return self._trim_visible_edges(chunks, final=True)
+        return [*last, *self._trim_visible_edges(chunks, final=True)]
 
     _ORPHAN_OPENERS = ("<tool_call", "<function=")
     _ORPHAN_CLOSERS = ("</tool_call>", "</function>")
@@ -37919,8 +37958,6 @@ class _ThinkingContentStreamSplitter:
                 self._think_line_prefix += char
 
     def _emit_thinking_text(self, chunks: list[tuple[str, str]], text: str) -> None:
-        # A call that stays reasoning is no file: its values lose the markers.
-        text = _strip_generated_chat_template_sentinels(text)
         self._note_thinking_text(text)
         self._append_chunk(chunks, "reasoning_content", text)
 
@@ -38155,22 +38192,6 @@ class _ThinkingContentStreamSplitter:
             return changed
         return changed
 
-    def _strip_stream_sentinels_from_pending(self, *, final: bool) -> bool:
-        if self._no_tools_declared or self._tool_markup_is_content:
-            sentinel_cleaned = _strip_generated_chat_template_sentinels(self._pending)
-        else:
-            sentinel_cleaned = _strip_sentinels_outside_values(
-                self._pending, complete=final
-            )
-        if sentinel_cleaned == self._pending:
-            return False
-        if len(CHAT_TEMPLATE_TURN_SENTINEL_RE.findall(sentinel_cleaned)) < len(
-            CHAT_TEMPLATE_TURN_SENTINEL_RE.findall(self._pending)
-        ):
-            self._saw_chat_template_sentinel = True
-        self._pending = sentinel_cleaned
-        return True
-
     def _drain_disabled(self, *, final: bool) -> list[tuple[str, str]]:
         chunks: list[tuple[str, str]] = []
         while self._pending:
@@ -38180,10 +38201,6 @@ class _ThinkingContentStreamSplitter:
                 for marker in CHAT_TEMPLATE_SENTINEL_MARKERS
             ):
                 break
-            if self._strip_stream_sentinels_from_pending(final=final):
-                if not self._pending:
-                    break
-                continue
             if self._consume_post_orphan_close_duplicate_prefix():
                 if not self._pending:
                     break
@@ -38343,10 +38360,6 @@ class _ThinkingContentStreamSplitter:
                 if self._inside_thinking:
                     self._follow_old_window(keep, 0, final=final)
                 break
-            if self._strip_stream_sentinels_from_pending(final=final):
-                if not self._pending:
-                    break
-                continue
             if self._inside_thinking:
                 pending_lower = _lower_same_length(self._pending)
                 close_match = QWEN_STYLE_REASONING_CLOSE_RE.search(self._pending)
@@ -38453,7 +38466,11 @@ class _ThinkingContentStreamSplitter:
                         else:
                             self._saw_explicit_reasoning_marker = True
                             rest = "\n" + rest[closed.end() :]
-                        self._open_native_turn(chunks, self._pending[:end] + rest)
+                        self._open_native_turn(
+                            chunks,
+                            self._pending[:end] + rest,
+                            () if closed is None else (end, closed.end()),
+                        )
                         break
                     self._inside_thinking = False
                     self._inside_tool_call = True
@@ -44232,6 +44249,7 @@ def create_app(state: ServerState) -> FastAPI:
                         suppress_tool_call_preamble=suppress_stream_tool_preamble,
                         single_call=single_tool_call_stream,
                         thinking=thinking_enabled,
+                        markers=lambda: getattr(splitter, "markers", None),
                     )
                     # Forced final-answer turns stream sanitized visible text
                     # through the buffered marker path; the tool-call
@@ -45975,18 +45993,26 @@ def create_app(state: ServerState) -> FastAPI:
                     sent, so the history holds it where the client gets it."""
                     dropped = int(stats.get("tool_calls_dropped") or 0)
                     reason = stats.get("tool_calls_dropped_reason")
-                    if dropped <= 0:
+                    markers = bool(stats.get("tool_call_chat_markers_removed"))
+                    if dropped <= 0 and not markers:
                         return []
                     if stats.get("tool_calls_emitted"):
                         if suppress_stream_tool_preamble:
                             # These clients get no content in a tool turn.
                             return []
-                    notice = _dropped_tool_calls_notice(
-                        dropped,
-                        reason,
-                        at_least=bool(stats.get("tool_calls_dropped_at_least")),
-                        declared=dropped_declared,
-                    )
+                    notices = []
+                    if dropped > 0:
+                        notices.append(
+                            _dropped_tool_calls_notice(
+                                dropped,
+                                reason,
+                                at_least=bool(stats.get("tool_calls_dropped_at_least")),
+                                declared=dropped_declared,
+                            )
+                        )
+                    if markers:
+                        notices.append(_CHAT_MARKERS_REMOVED_NOTICE)
+                    notice = "\n\n".join(notices)
                     sent = "".join(history_content_chunks)
                     if sent.strip():
                         newlines = len(sent) - len(sent.rstrip("\n"))
@@ -46583,11 +46609,12 @@ def create_app(state: ServerState) -> FastAPI:
                                     model_ended=_model_ended_turn(generated),
                                 ):
                                     yield mark_sse_sent(chunk)
+                            raw_markers = ChatMarkers.of(
+                                str(generated.get("text") or ""), calls=tools_active
+                            )
                             raw_generated_text = (
                                 _strip_continuation_markers_outside_calls(
-                                    _strip_sentinels_outside_values(
-                                        str(generated.get("text") or "")
-                                    )
+                                    raw_markers.text
                                 )
                             )
                             raw_reasoning_text, raw_content_text, thinking_closed = (
@@ -46596,6 +46623,7 @@ def create_app(state: ServerState) -> FastAPI:
                                     raw_generated_text,
                                     thinking_enabled=thinking_enabled,
                                     tools=tool_specs,
+                                    markers=raw_markers,
                                 )
                             )
                             extraction = (
@@ -46608,6 +46636,7 @@ def create_app(state: ServerState) -> FastAPI:
                                     model_ended=_model_ended_turn(generated),
                                     repair_unclosed=repair_unclosed_calls,
                                     thinking_closed=thinking_closed,
+                                    markers=raw_markers,
                                 )
                                 # Forced final-answer turns already streamed
                                 # sanitized visible text through the buffered
@@ -46682,6 +46711,13 @@ def create_app(state: ServerState) -> FastAPI:
                                 stats["tool_calls_emitted"] = len(
                                     assistant_tool_calls or []
                                 )
+                                if assistant_tool_calls and (
+                                    content_tool_translator.markers_lost
+                                    if streamed_assistant_tool_calls
+                                    and content_tool_translator is not None
+                                    else getattr(extraction, "markers_lost", False)
+                                ):
+                                    stats["tool_call_chat_markers_removed"] = True
                                 note_dropped_tool_calls(stats, extraction)
                                 _record_calls_left_in_reasoning(
                                     stats, extraction, response_id=response_id
@@ -47748,15 +47784,17 @@ def create_app(state: ServerState) -> FastAPI:
         generated["stats"]["hidden_generation_repair_used"] = False
         generated["stats"]["early_tool_cancel_used"] = False
         if tools_active:
-            raw_text = _strip_continuation_markers_outside_calls(
-                _strip_sentinels_outside_values(str(generated.get("text") or ""))
+            raw_markers = ChatMarkers.of(
+                str(generated.get("text") or ""), calls=True
             )
+            raw_text = _strip_continuation_markers_outside_calls(raw_markers.text)
             raw_reasoning_text, raw_content_text, thinking_closed = (
                 _split_turn_for_tools(
                     state,
                     raw_text,
                     thinking_enabled=thinking_enabled,
                     tools=tool_specs,
+                    markers=raw_markers,
                 )
             )
             extraction = _extract_turn_tool_calls(
@@ -47768,6 +47806,7 @@ def create_app(state: ServerState) -> FastAPI:
                 model_ended=_model_ended_turn(generated),
                 repair_unclosed=str(raw_request.url.path or "") != "/v1/messages",
                 thinking_closed=thinking_closed,
+                markers=raw_markers,
             )
             tool_calls = extraction.tool_calls
             if (
@@ -47782,6 +47821,8 @@ def create_app(state: ServerState) -> FastAPI:
             generated["stats"]["tool_parser_source"] = extraction.parser_source
             generated["stats"]["tool_parse_status"] = extraction.status
             generated["stats"]["tool_calls_emitted"] = len(tool_calls or [])
+            if tool_calls and getattr(extraction, "markers_lost", False):
+                generated["stats"]["tool_call_chat_markers_removed"] = True
             dropped_calls = int(getattr(extraction, "dropped_calls", 0) or 0)
             dropped_at_least = bool(getattr(extraction, "dropped_at_least", False))
             dropped_reason = getattr(extraction, "dropped_reason", None)
@@ -47848,6 +47889,10 @@ def create_app(state: ServerState) -> FastAPI:
                 if extraction is not None and extraction.cleaned_text
                 else ""
             )
+            if generated["stats"].get("tool_call_chat_markers_removed"):
+                assistant_content = _append_unexecuted_tool_notice(
+                    assistant_content, _CHAT_MARKERS_REMOVED_NOTICE
+                )
             if dropped_calls > 0:
                 assistant_content = _append_unexecuted_tool_notice(
                     assistant_content,
