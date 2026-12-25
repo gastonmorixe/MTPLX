@@ -192,6 +192,8 @@ class _Block:
     raw: Any
     can_be_cut: bool = False
     repaired: bool = False
+    # Where the values stand in the text, in order.
+    spans: list[tuple[int, int]] = field(default_factory=list)
     # The call for the client. None: only this call is refused.
     call: tuple[str, dict[str, Any]] | None = None
 
@@ -358,7 +360,7 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
             return _Refusal(
                 start, UNRECOGNIZED, "unsupported tool_call payload format"
             )
-        block = _Block(start, end, *call)
+        block = _Block(start, end, *call, spans=[(position + 1, end - 1)])
         return _close_block(text, block, needs_function=False)
 
     function = _FUNCTION_RE.match(text, position)
@@ -387,15 +389,15 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
                 at_end=not closed,
             )
         value, end = read
-        return _close_block(
-            text, _Block(start, end, name, value), needs_function=True
-        )
+        block = _Block(start, end, name, value, spans=[(position + 1, end - 1)])
+        return _close_block(text, block, needs_function=True)
 
     if function.group(1):
         parameter_re = _PARAMETER_RE
     else:
         parameter_re = _NAMED_PARAMETER_RE
     pairs: list[tuple[str, str]] = []
+    spans: list[tuple[int, int]] = []
     while (parameter := parameter_re.match(text, position)) is not None:
         key, value_start = parameter.group(1), parameter.end()
         value_end = -1
@@ -430,6 +432,7 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
         if any(key == other for other, _ in pairs):
             return _Refusal(start, MARKUP_IN_VALUE, "a parameter is written twice")
         pairs.append((key, value))
+        spans.append((value_start, value_end))
         position = closer.end()
     if not pairs and not _FUNCTION_CLOSE_RE.match(text, position):
         at_end = _CLOSE_TAG_RE.search(text, position) is None
@@ -443,7 +446,7 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
         )
     block = _close_block(
         text,
-        _Block(start, position, name, pairs, can_be_cut=bool(pairs)),
+        _Block(start, position, name, pairs, can_be_cut=bool(pairs), spans=spans),
         needs_function=True,
     )
     if isinstance(block, _Refusal):
@@ -468,6 +471,53 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
         if len(_XML_PARAMETER_RE.findall(value)) > value.count("</parameter>"):
             return _Refusal(start, MARKUP_IN_VALUE, "tool-call markup in a value")
     return block
+
+
+def remove_outside_values(
+    text: str, marker: re.Pattern[str], *, complete: bool = True
+) -> str:
+    """``text`` without ``marker``, but the values of its calls keep theirs.
+
+    A chat marker in a value is text of a file. The calls are read without the
+    markers, so a marker never decides where a call or a value ends.
+    ``complete`` is False while more text can come: an open block then stays
+    as it is, because its values are not known."""
+    if marker.search(text) is None or NATIVE_OPENER_RE.search(text) is None:
+        return marker.sub("", text)
+    text = without_spaced_openers(text)
+    # (where the marker stood in the text without markers, the marker)
+    parts, markers, position, length = [], [], 0, 0
+    for found in marker.finditer(text):
+        parts.append(text[position : found.start()])
+        length += found.start() - position
+        markers.append((length, found.group()))
+        position = found.end()
+    plain = "".join((*parts, text[position:]))
+
+    spans: list[tuple[int, int]] = []
+    position = 0
+    while (opener := NATIVE_OPENER_RE.search(plain, position)) is not None:
+        block = read_block(plain, opener.start())
+        whole = isinstance(block, _Block)
+        if not complete and (block.repaired if whole else block.at_end):
+            spans.append((opener.start(), len(plain)))
+            break
+        if whole:
+            spans.extend(block.spans)
+            position = block.end
+        elif block.at_end:
+            break
+        else:
+            position = opener.end()
+
+    parts, position, index = [], 0, 0
+    for at, found in markers:
+        while index < len(spans) and spans[index][1] < at:
+            index += 1
+        if index < len(spans) and spans[index][0] <= at:
+            parts.extend((plain[position:at], found))
+            position = at
+    return "".join((*parts, plain[position:]))
 
 
 def native_block_end(text: str, start: int) -> tuple[int | None, bool]:
@@ -734,6 +784,16 @@ def read_native_turn(
                 refusal = _Refusal(start, TEXT_BETWEEN, "text between tool calls")
             elif _has_orphan_closer(gap):
                 refusal = _Refusal(start, MARKUP_IN_VALUE, "orphan closing tags")
+            elif (
+                blocks
+                and blocks[-1].names_a_tag()
+                and _NATIVE_TAG_RE.search(_without_inline_code(gap))
+            ):
+                # The value names a tag and a lone tag stands behind the call:
+                # the three closing tags were possibly text of that value.
+                refusal = _Refusal(
+                    start, MARKUP_IN_VALUE, "tool-call tag behind a call", cut=True
+                )
             else:
                 spans = _other_calls(gap)
                 others.extend((start + a, start + b) for a, b in spans)

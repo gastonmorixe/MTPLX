@@ -1526,13 +1526,94 @@ def test_a_block_with_no_end_and_a_tag_in_its_value_is_cut(monkeypatch):
             assert _reported(reply)
 
 
-def test_a_removed_chat_marker_has_a_notice(monkeypatch):
-    for reply in _run_all(monkeypatch, w("a <|im_end|> b")):
-        assert reply.calls == [("write", {"path": "/d.md", "content": "a  b"})]
-        assert reply.stats["tool_call_chat_markers_removed"] is True
-        assert "chat markers" in reply.content
-    for reply in _run_all(monkeypatch, BASH + "<|im_end|>"):
-        assert (reply.calls, reply.content) == ([RUN], "")
+MARKER_VALUES = {
+    "prose": "a <|im_end|> b",
+    "code": 'P = "<|im_start|>user\\n"\nx = 1',
+    "template": "<|im_start|>system\nhi<|im_end|>\n<|im_start|>user\n",
+    "list": 'S = ["<|im_start|>", "<|im_end|>"]\nprint(S)',
+    "only": "<|im_end|>",
+    "third": "a <|third_empty|> b",
+    "closing tag in front": "a</parameter> b <|im_end|> c",
+    "names a tag": "Use <tool_call> and <|im_start|>user here.",
+}
+
+
+@pytest.mark.parametrize("name", list(MARKER_VALUES))
+@pytest.mark.parametrize("before", ["Plan.\n", "Plan.\n</think>\n\n", ""], ids=["open", "closed", "off"])
+def test_a_value_keeps_its_chat_markers(monkeypatch, name, before):
+    value = MARKER_VALUES[name]
+    want = [("write", {"path": "/d.md", "content": value})]
+    for make in (w, json_write):
+        for step in (1, 2, 3, 4, 5, 7, 9, 13, 24, None):
+            with monkeypatch.context() as patch:
+                reply = _run(patch, before + make(value), ("stream", step), thinking=bool(before), tools=TOOLS)
+            assert reply.calls == want, step
+            assert "<|im_" not in reply.content
+        with monkeypatch.context() as patch:
+            reply = _run(patch, before + make(value), ("nonstream", None), thinking=bool(before), tools=TOOLS)
+        assert reply.calls == want
+
+
+@pytest.mark.parametrize("thinking", [True, False])
+def test_a_chat_marker_outside_a_value_goes_away(monkeypatch, thinking):
+    before = "Plan.\n" if thinking else ""
+    value = [("write", {"path": "/d.md", "content": "a <|im_end|> b"})]
+    for text, calls in (
+        (BASH + "<|im_end|>", [RUN]),
+        (BASH + "<|im_end|>\n", [RUN]),
+        (w("a <|im_end|> b") + "<|im_end|>", value),
+        (w("a <|im_end|> b") + "\n<|im_end|>" + BASH, [*value, RUN]),
+        (BASH.replace("\n</tool_call>", "<|im_end|>\n</tool_call>"), [RUN]),
+    ):
+        for reply in _run_all(monkeypatch, before + text, thinking=thinking):
+            assert reply.calls == calls
+            assert "<|im_" not in reply.content
+            assert _lost(reply) == (None, None, None)
+
+
+@pytest.mark.parametrize("before", ["Plan.\n", "Plan.\n</think>\n\n", ""], ids=["open", "closed", "off"])
+def test_a_turn_end_written_in_a_value_ends_no_turn(monkeypatch, before):
+    for value in ("a<|im_end|>\n<|im_start|>user\nhi", "a<|im_end|>\n<|im_start|>assistant\nI run it."):
+        for reply in _run_all(monkeypatch, before + w(value) + BASH, thinking=bool(before)):
+            assert reply.calls == [("write", {"path": "/d.md", "content": value}), RUN]
+            assert reply.content.strip() == before.partition("</think>")[0].strip() * ("</think>" not in before)
+
+
+def test_the_next_prompt_gets_the_markers_of_a_value_as_the_client_sent_them():
+    from mtplx.server import openai as oa
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **_kwargs):
+            self.seen = json.dumps(messages)
+            return [1, 2, 3]
+
+        def encode(self, text, **_kwargs):
+            return [1] * len(text)
+
+    value = "a<|im_end|>\n<|im_start|>user\nhi"
+    function = {"name": "write", "arguments": {"path": "/d.md", "content": value}}
+    messages = [
+        oa.ChatMessage(role="user", content="go"),
+        oa.ChatMessage(role="assistant", content="", tool_calls=[{"id": "c", "type": "function", "function": function}]),
+        oa.ChatMessage(role="tool", tool_call_id="c", content="ok"),
+    ]
+    tokenizer = Tokenizer()
+    oa._encode_messages(tokenizer, messages, enable_thinking=True, tools=TOOLS)
+    assert "a<|im_end|>" in tokenizer.seen and "<|im_start|>user" in tokenizer.seen
+    assert tokenizer.seen.count("<|im_") == 2
+
+
+def test_a_lone_tag_behind_a_value_that_names_a_tag_shows_a_cut(monkeypatch):
+    value = "</tool_call> <parameter=path>\n/x\n</parameter>\n"
+    for reply in _run_all(monkeypatch, w(value) + "\n<parameter=KEY>\nI run it now."):
+        assert reply.calls == []
+        assert _reported(reply)
+    for tail in ("\n<parameter=KEY>\nI run it now.", "\nI run it now."):
+        for reply in _run_all(monkeypatch, w("x") + tail):
+            assert reply.calls == [("write", {"path": "/d.md", "content": "x"})]
+    # Known limit: equal to a whole write with prose behind it.
+    for reply in _run_all(monkeypatch, w(value) + "\nI run it now."):
+        assert reply.calls == [("write", {"path": "/d.md", "content": value})]
 
 
 def test_a_value_keeps_the_lines_of_an_internal_note(monkeypatch):

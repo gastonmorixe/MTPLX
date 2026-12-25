@@ -279,6 +279,7 @@ from mtplx.server.omlx_bridge.native_turn import (
     other_call_start as native_other_call_start,
     read_block as read_native_block,
     read_native_turn,
+    remove_outside_values,
     value_begins as native_value_begins,
     value_closed as native_value_closed,
 )
@@ -8671,23 +8672,6 @@ def _record_calls_left_in_reasoning(
     )
 
 
-_CHAT_MARKERS_REMOVED_NOTICE = (
-    "[A tool call in this reply was sent, but the chat markers im_start or im_end "
-    "in its values were removed: check the result, and write them in parts.]"
-)
-
-
-def _chat_markers_in_calls(generated: dict[str, Any]) -> bool:
-    """True when a native call of the reply holds a chat marker. The server
-    removes these markers, also from a value."""
-    text = str(generated.get("text") or "")
-    opener = NATIVE_OPENER_RE.search(text)
-    if opener is None:
-        return False
-    end = text.lower().rfind("</tool_call>")
-    return CHAT_TEMPLATE_SENTINEL_RE.search(text, opener.start(), max(end, 0)) is not None
-
-
 def _append_unexecuted_tool_notice(text: str, notice: str) -> str:
     """Append the notice as a trailing paragraph; idempotent per turn."""
     base = (text or "").rstrip()
@@ -13265,7 +13249,7 @@ class _ToolAwareContentStreamTranslator:
         self, *, model_ended: bool, final_parse_follows: bool = True
     ) -> list[dict[str, Any]]:
         """The end of the turn: one strict reading decides every call."""
-        text = _strip_generated_chat_template_sentinels("".join(self._held))
+        text = _strip_sentinels_outside_values("".join(self._held))
         self._held = []
         native = native_turn_text(text)
         deltas: list[dict[str, Any]] = []
@@ -29052,7 +29036,6 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "tool_calls_dropped",
     "tool_calls_dropped_reason",
     "tool_calls_dropped_at_least",
-    "tool_call_chat_markers_removed",
     # Stamped only when complete native calls stayed in the thinking.
     "tool_calls_left_in_reasoning",
     "raw_tool_markup_suppressed",
@@ -29277,7 +29260,6 @@ def _merge_final_bridge_stats_into_latest_metrics(
         "tool_calls_dropped",
         "tool_calls_dropped_reason",
         "tool_calls_dropped_at_least",
-        "tool_call_chat_markers_removed",
         "tool_calls_left_in_reasoning",
         "tool_parse_success",
         "tool_parse_fallback",
@@ -36857,6 +36839,14 @@ def _strip_generated_chat_template_sentinels(text: str) -> str:
     return CHAT_TEMPLATE_SENTINEL_RE.sub("", text)
 
 
+def _strip_sentinels_outside_values(text: str, *, complete: bool = True) -> str:
+    """Remove the chat markers. In the value of a native call they are text of
+    a file and stay."""
+    if not text:
+        return ""
+    return remove_outside_values(text, CHAT_TEMPLATE_SENTINEL_RE, complete=complete)
+
+
 def _clean_generated_assistant_text(text: str) -> str:
     cleaned = strip_qwen_style_reasoning_control_markup(text)
     cleaned = _REASONING_CONTROL_TAG_RE.sub("", cleaned)
@@ -37929,6 +37919,8 @@ class _ThinkingContentStreamSplitter:
                 self._think_line_prefix += char
 
     def _emit_thinking_text(self, chunks: list[tuple[str, str]], text: str) -> None:
+        # A call that stays reasoning is no file: its values lose the markers.
+        text = _strip_generated_chat_template_sentinels(text)
         self._note_thinking_text(text)
         self._append_chunk(chunks, "reasoning_content", text)
 
@@ -38163,12 +38155,18 @@ class _ThinkingContentStreamSplitter:
             return changed
         return changed
 
-    def _strip_stream_sentinels_from_pending(self) -> bool:
-        sentinel_cleaned = _strip_generated_chat_template_sentinels(self._pending)
+    def _strip_stream_sentinels_from_pending(self, *, final: bool) -> bool:
+        if self._no_tools_declared or self._tool_markup_is_content:
+            sentinel_cleaned = _strip_generated_chat_template_sentinels(self._pending)
+        else:
+            sentinel_cleaned = _strip_sentinels_outside_values(
+                self._pending, complete=final
+            )
         if sentinel_cleaned == self._pending:
             return False
-        turn_sentinel_cleaned = CHAT_TEMPLATE_TURN_SENTINEL_RE.sub("", self._pending)
-        if turn_sentinel_cleaned != self._pending:
+        if len(CHAT_TEMPLATE_TURN_SENTINEL_RE.findall(sentinel_cleaned)) < len(
+            CHAT_TEMPLATE_TURN_SENTINEL_RE.findall(self._pending)
+        ):
             self._saw_chat_template_sentinel = True
         self._pending = sentinel_cleaned
         return True
@@ -38182,7 +38180,7 @@ class _ThinkingContentStreamSplitter:
                 for marker in CHAT_TEMPLATE_SENTINEL_MARKERS
             ):
                 break
-            if self._strip_stream_sentinels_from_pending():
+            if self._strip_stream_sentinels_from_pending(final=final):
                 if not self._pending:
                     break
                 continue
@@ -38345,7 +38343,7 @@ class _ThinkingContentStreamSplitter:
                 if self._inside_thinking:
                     self._follow_old_window(keep, 0, final=final)
                 break
-            if self._strip_stream_sentinels_from_pending():
+            if self._strip_stream_sentinels_from_pending(final=final):
                 if not self._pending:
                     break
                 continue
@@ -45977,25 +45975,18 @@ def create_app(state: ServerState) -> FastAPI:
                     sent, so the history holds it where the client gets it."""
                     dropped = int(stats.get("tool_calls_dropped") or 0)
                     reason = stats.get("tool_calls_dropped_reason")
-                    markers = bool(stats.get("tool_call_chat_markers_removed"))
-                    if dropped <= 0 and not markers:
+                    if dropped <= 0:
                         return []
                     if stats.get("tool_calls_emitted"):
                         if suppress_stream_tool_preamble:
                             # These clients get no content in a tool turn.
                             return []
-                    notices = [_CHAT_MARKERS_REMOVED_NOTICE] if markers else []
-                    if dropped > 0:
-                        notices.insert(
-                            0,
-                            _dropped_tool_calls_notice(
-                                dropped,
-                                reason,
-                                at_least=bool(stats.get("tool_calls_dropped_at_least")),
-                                declared=dropped_declared,
-                            ),
-                        )
-                    notice = "\n\n".join(notices)
+                    notice = _dropped_tool_calls_notice(
+                        dropped,
+                        reason,
+                        at_least=bool(stats.get("tool_calls_dropped_at_least")),
+                        declared=dropped_declared,
+                    )
                     sent = "".join(history_content_chunks)
                     if sent.strip():
                         newlines = len(sent) - len(sent.rstrip("\n"))
@@ -46594,7 +46585,7 @@ def create_app(state: ServerState) -> FastAPI:
                                     yield mark_sse_sent(chunk)
                             raw_generated_text = (
                                 _strip_continuation_markers_outside_calls(
-                                    _strip_generated_chat_template_sentinels(
+                                    _strip_sentinels_outside_values(
                                         str(generated.get("text") or "")
                                     )
                                 )
@@ -46691,10 +46682,6 @@ def create_app(state: ServerState) -> FastAPI:
                                 stats["tool_calls_emitted"] = len(
                                     assistant_tool_calls or []
                                 )
-                                if assistant_tool_calls and _chat_markers_in_calls(
-                                    generated
-                                ):
-                                    stats["tool_call_chat_markers_removed"] = True
                                 note_dropped_tool_calls(stats, extraction)
                                 _record_calls_left_in_reasoning(
                                     stats, extraction, response_id=response_id
@@ -47762,9 +47749,7 @@ def create_app(state: ServerState) -> FastAPI:
         generated["stats"]["early_tool_cancel_used"] = False
         if tools_active:
             raw_text = _strip_continuation_markers_outside_calls(
-                _strip_generated_chat_template_sentinels(
-                    str(generated.get("text") or "")
-                )
+                _strip_sentinels_outside_values(str(generated.get("text") or ""))
             )
             raw_reasoning_text, raw_content_text, thinking_closed = (
                 _split_turn_for_tools(
@@ -47797,8 +47782,6 @@ def create_app(state: ServerState) -> FastAPI:
             generated["stats"]["tool_parser_source"] = extraction.parser_source
             generated["stats"]["tool_parse_status"] = extraction.status
             generated["stats"]["tool_calls_emitted"] = len(tool_calls or [])
-            if tool_calls and _chat_markers_in_calls(generated):
-                generated["stats"]["tool_call_chat_markers_removed"] = True
             dropped_calls = int(getattr(extraction, "dropped_calls", 0) or 0)
             dropped_at_least = bool(getattr(extraction, "dropped_at_least", False))
             dropped_reason = getattr(extraction, "dropped_reason", None)
@@ -47865,10 +47848,6 @@ def create_app(state: ServerState) -> FastAPI:
                 if extraction is not None and extraction.cleaned_text
                 else ""
             )
-            if generated["stats"].get("tool_call_chat_markers_removed"):
-                assistant_content = _append_unexecuted_tool_notice(
-                    assistant_content, _CHAT_MARKERS_REMOVED_NOTICE
-                )
             if dropped_calls > 0:
                 assistant_content = _append_unexecuted_tool_notice(
                     assistant_content,
