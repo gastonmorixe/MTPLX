@@ -399,7 +399,7 @@ def test_each_passing_first_call_check_logs_one_engagement_line(capsys):
 @pytest.mark.skipif(os.geteuid() == 0, reason="permissions do not stop root")
 def test_an_untraversable_include_directory_keeps_the_stock_path(tmp_path, monkeypatch):
     """Where MLX's include directory cannot be traversed, the header lookup
-    itself raises (``Path.is_file()`` propagates PermissionError); the lookup
+    itself raises (on every Python, unlike ``Path.is_file()``); the lookup
     sits inside the same fallback, so the prefill keeps the stock path."""
 
     import functools
