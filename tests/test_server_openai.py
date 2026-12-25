@@ -13197,6 +13197,8 @@ def test_chat_stream_tools_plain_content_stays_incremental(monkeypatch):
 
 
 def test_chat_stream_tool_call_arguments_are_incremental(monkeypatch):
+    # The arguments are longer than one piece.
+    monkeypatch.setattr(openai, "HELD_ARGUMENT_CHUNK_CHARS", 4)
     state = _fake_state()
     state.args.stream_interval = 1
     client = TestClient(create_app(state))

@@ -1627,3 +1627,33 @@ def test_held_arguments_go_out_in_large_pieces(monkeypatch, path, unit):
         assert json.loads("".join(pieces)) == {"path": "/d.md", "content": value}
         assert max(map(len, pieces)) <= PIECE
         assert len(events) <= 30
+
+
+OPEN_READ = "<tool_call>\n<function=read>\n<parameter=path>\n/b"
+UNREADABLE_READ = "<tool_call>\n<function=read>\nthe file\n</function>\n</tool_call>"
+
+
+@pytest.mark.parametrize("bad", [OPEN_READ, UNREADABLE_READ], ids=["open", "unreadable"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Use <tool_call> tags.",
+        "{% if tools %}<tool_call>\n<function={{ name }}>\n{% endif %}",
+    ],
+    ids=["prose", "template"],
+)
+def test_a_value_that_names_a_tag_goes_out_in_front_of_a_bad_call(monkeypatch, value, bad):
+    for reply in _run_all(monkeypatch, f"{GOOD}{w(value)}\n{bad}"):
+        assert reply.calls == [READ, ("write", {"path": "/d.md", "content": value})]
+        assert _lost(reply)[0] == 1
+
+
+def test_a_cut_write_that_names_a_tag_in_front_of_a_bad_call_is_refused(monkeypatch):
+    for tag, behind in (
+        ("<function=NAME> ", f"{BASH[:-len('</tool_call>')]}<function=NAME>\n<parameter=KEY>\n"),
+        ("<tool_call>", f"{BASH[:-len('</tool_call>')]}{BASH}\n"),
+        ("<parameter=path>\n/x\n</parameter> ", f"<function=NAME>\n<parameter=KEY> x {HEAD}"),
+    ):
+        for reply in _run_all(monkeypatch, GOOD + w(f"{tag}\n{CLOSE}\n{behind}")):
+            assert reply.calls in ([READ], [])
+            assert _reported(reply)

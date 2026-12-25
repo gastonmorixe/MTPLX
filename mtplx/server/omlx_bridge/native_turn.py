@@ -194,8 +194,16 @@ class _Block:
     # The call for the client. None: only this call is refused.
     call: tuple[str, dict[str, Any]] | None = None
 
-    def has_markup(self) -> bool:
+    def names_a_tag(self) -> bool:
         return self.can_be_cut and any(TAG_RE.search(text) for _, text in self.raw)
+
+    def may_be_cut(self) -> bool:
+        """True when a value has an open example call or an orphan closing tag.
+        A value that only names a tag is no sign of a cut."""
+        return self.can_be_cut and any(
+            not _has_one_reading(text) or _has_orphan_closer(text)
+            for _, text in self.raw
+        )
 
 
 @dataclass
@@ -779,8 +787,8 @@ def read_native_turn(
         refusal.cut
         or _has_orphan_closer(text[refusal.start :])
         or bool(names and name and convert(name, {})[0] not in names)
-        # A value with tags in front of a refusal can be the cut one.
-        or any(block.has_markup() for block in blocks)
+        # Such a value in front of a refusal can be the cut one.
+        or any(block.may_be_cut() for block in blocks)
     )
     if orphan and model_ended:
         # Some value before this point was cut. The first block with a value
@@ -790,6 +798,15 @@ def read_native_turn(
         for index, block in enumerate(blocks):
             if block.can_be_cut:
                 start = block.start
+                del blocks[index:]
+                break
+    elif model_ended and _PARAMETER_CLOSE_RE.search(text, refusal.start):
+        # The real end of a cut call can stand behind the refusal. A value that
+        # names a tag can then be the cut one: the calls in front of it are safe.
+        for index, block in enumerate(blocks):
+            if block.names_a_tag():
+                turn.reason, turn.declared = MARKUP_IN_VALUE, ()
+                start, orphan = block.start, True
                 del blocks[index:]
                 break
     turn.calls = [block.call for block in blocks if block.call]
