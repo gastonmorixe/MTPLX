@@ -12211,6 +12211,10 @@ def _parse_generated_tool_calls_or_content(
     return tool_calls, None
 
 
+# The arguments of a held call go out in pieces of this size.
+HELD_ARGUMENT_CHUNK_CHARS = 8192
+
+
 def _stream_tool_call_deltas(
     tool_calls: list[dict[str, Any]],
     *,
@@ -13333,7 +13337,11 @@ class _ToolAwareContentStreamTranslator:
         self._emitted_tool_deltas = True
         deltas.extend(
             _stream_tool_call_deltas(
-                self.tool_calls, argument_chunk_chars=self._argument_chunk_chars
+                self.tool_calls,
+                # The full text is here: small pieces only cost time and bytes.
+                argument_chunk_chars=max(
+                    self._argument_chunk_chars, HELD_ARGUMENT_CHUNK_CHARS
+                ),
             )
         )
         return [d for d in deltas if d.get("tool_calls") or d.get("content")]

@@ -1553,3 +1553,77 @@ def test_a_file_of_this_repository_is_written_in_full(monkeypatch, name):
             with monkeypatch.context() as patch:
                 reply = _run(patch, make(value), lane, tools=TOOLS)
             assert reply.calls == [("write", {"path": "/d.md", "content": value})]
+
+
+PIECE = oa.HELD_ARGUMENT_CHUNK_CHARS
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize(
+    "unit",
+    ["line of text\n", "\u65e5\u672c\u8a9e", "\U0001f600\U0001f44d\U0001f3fd", 'a "b" \\c\\ \\n '],
+    ids=["ascii", "cjk", "emoji", "escapes"],
+)
+def test_held_arguments_go_out_in_large_pieces(monkeypatch, path, unit):
+    """One event for each character made 28 MB of a 100 KB file. ``shift``
+    moves each character and each escape over the border of a piece."""
+    schema = {"type": "object", "properties": {"path": STR, "content": STR}}
+    if path == "/v1/messages":
+        tools = [{"name": "write", "input_schema": schema}]
+        body = {"model": "m", "thinking": {"type": "disabled"}}
+    else:
+        tools = [{"type": "function", "function": {"name": "write", "parameters": schema}}]
+        body = {"enable_thinking": False}
+    for shift in range(6):
+        value = "x" * shift + unit * (100_000 // len(unit))
+        text = w(value)
+        state = _fake_state()
+        state.args.stats_footer = False
+        state.args.stream_interval = 1
+        state.runtime.tokenizer.decode = lambda tokens, text=text, **_k: text if tokens else ""
+
+        def generate(_state, _prompt, text=text, **kwargs):
+            if callback := kwargs.get("token_callback"):
+                callback([0])
+            stats = {
+                "generation_mode": kwargs["generation_mode"],
+                "mtp_depth": kwargs["depth"],
+                "completion_tokens": 1,
+            }
+            return {
+                "text": text, "tokens": [0], "stats": stats, "prompt_tokens": 3,
+                "completion_tokens": 1, "finish_reason": "stop",
+            }  # fmt: skip
+
+        monkeypatch.setattr(oa, "_encode_messages", lambda *_a, **_k: [1, 2, 3])
+        monkeypatch.setattr(oa, "_run_generation", generate)
+        response = TestClient(oa.create_app(state)).post(
+            path,
+            headers={"x-mtplx-cache-mode": "bypass"},
+            json={
+                **body, "messages": [{"role": "user", "content": "go"}],
+                "tools": tools, "stream": True, "max_tokens": 4096,
+            },
+        )  # fmt: skip
+        assert response.status_code == 200, response.text[:300]
+        events = [
+            json.loads(line[5:])
+            for line in response.text.splitlines()
+            if line.startswith("data:") and "[DONE]" not in line
+        ]
+        if path == "/v1/messages":
+            pieces = [
+                event["delta"]["partial_json"]
+                for event in events
+                if event.get("delta", {}).get("type") == "input_json_delta"
+            ]
+        else:
+            pieces = [
+                call["function"].get("arguments") or ""
+                for event in events
+                for choice in event.get("choices") or []
+                for call in (choice.get("delta") or {}).get("tool_calls") or []
+            ]
+        assert json.loads("".join(pieces)) == {"path": "/d.md", "content": value}
+        assert max(map(len, pieces)) <= PIECE
+        assert len(events) <= 30
