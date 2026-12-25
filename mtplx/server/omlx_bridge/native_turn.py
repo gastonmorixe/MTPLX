@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,13 +26,27 @@ UNRECOGNIZED = "unrecognized_payload"
 TEXT_BETWEEN = "text_between_calls"
 CUT_REPLY = "reply_cut_off"
 UNDECLARED = "undeclared_parameter"
+OPEN_PARAMETER = "parameter_not_closed"
 
-# A tag, not a prefix: "<functional>" and "<tool_call and" are plain text.
-TAG_RE = re.compile(
-    r"<tool_call>|</tool_call>|<function[=\s>]|</function>"
-    r"|<parameter[=\s>]|</parameter>",
-    re.IGNORECASE,
+# The exact shapes of a call in the usual form. All other text is plain, also
+# "<functional>", "List<Parameter>" and "<parameter name="rate">".
+_NATIVE_TAGS = (
+    r"<tool_call>|</tool_call>|<function=\s*[^<>\s]+\s*>|</function>"
+    r"|<parameter=\s*[^<>\s]+\s*>|</parameter>"
 )
+_NAMED_TAGS = r"<(?:function|parameter)\s+name\s*=[^<>]*(?<!/)>"
+_NATIVE_TAG_RE = re.compile(_NATIVE_TAGS, re.IGNORECASE)
+_NAMED_TAG_RE = re.compile(f"{_NATIVE_TAGS}|{_NAMED_TAGS}", re.IGNORECASE)
+# Each tag that opens or closes an element, in all forms. Two lower-case XML
+# elements belong to it, because their closing tags are the native ones.
+TAG_RE = re.compile(
+    f"{_NATIVE_TAGS}|{_NAMED_TAGS}|(?-i:<function>|<parameter>)", re.IGNORECASE
+)
+_PARAMETER_NAME_RE = re.compile(r"<parameter=\s*([^<>\s]+)\s*>", re.IGNORECASE)
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)")
+_TAG_KIND_RE = re.compile(r"tool_call|function|parameter")
+# An XML element that "</parameter>" can close.
+_XML_PARAMETER_RE = re.compile(r"<parameter(?:\s[^<>]*)?(?<!/)>")
 NATIVE_OPENER_RE = re.compile(
     r"<tool_call>\s*(?:<function[=\s>]|\{)", re.IGNORECASE
 )
@@ -49,8 +63,11 @@ _NAMED_PARAMETER_RE = re.compile(
 )
 _PARAMETER_CLOSE_RE = re.compile(r"</parameter>", re.IGNORECASE)
 _BLOCK_IN_TEXT_RE = re.compile(
-    r"<tool_call>\s*<function[=\s].*?</tool_call>", re.IGNORECASE | re.DOTALL
+    r"<tool_call>\s*<function(?:=\s*([^<>\s]+)|\s+name=\"([^\"<>]+)\")\s*>.*?"
+    r"</tool_call>",
+    re.IGNORECASE | re.DOTALL,
 )
+_XML_CLOSERS = {"</parameter>", "</function>"}
 _CLOSING_TAGS_RE = re.compile(
     r"</parameter>\s*</function>\s*</tool_call>", re.IGNORECASE
 )
@@ -63,19 +80,50 @@ _JSON = json.JSONDecoder()
 Convert = Callable[[str, Any], tuple[str, dict[str, Any], str | None]]
 
 
-def has_undeclared_parameter(arguments: dict[str, Any], schema: Any) -> bool:
-    """True when a parameter behind the first one is not in the tool schema.
+# With one of these, "properties" does not name every parameter of a tool.
+_OPEN_SCHEMA_KEYS = ("anyOf", "oneOf", "allOf", "$ref", "patternProperties")
+
+
+class TwoReadings(ValueError):
+    """Raised by a ``Convert``: the parameters of the call have two readings."""
+
+    def __init__(self, code: str, detail: str, declared: tuple[str, ...] = ()):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+        self.declared = declared
+
+
+def check_parameters(
+    name: str, arguments: dict[str, Any], raw: list[tuple[str, str]], schema: Any
+) -> None:
+    """Raise ``TwoReadings`` when the tool schema shows a cut or a joined value.
 
     ``</parameter>`` and ``<parameter=KEY>`` inside a value cut that value and
-    make a new parameter. An undeclared name is the only sign of it."""
-    if not isinstance(schema, dict) or schema.get("additionalProperties"):
-        return False
-    declared = schema.get("properties")
-    return bool(declared) and any(key not in declared for key in list(arguments)[1:])
-
-
-class UndeclaredParameter(ValueError):
-    """Raised by a ``Convert``: the call has two readings."""
+    make a new parameter: an undeclared name behind the first one is the only
+    sign of it. A missing ``</parameter>`` puts the next parameter into the
+    value: that value then names a declared parameter that the call lacks."""
+    declared = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(declared, dict) or not declared:
+        return
+    used = {key.lower() for key in (*arguments, *(key for key, _ in raw))}
+    missing = {key.lower() for key in declared} - used
+    for _key, value in raw:
+        for tag in _PARAMETER_NAME_RE.finditer(value):
+            if tag.group(1).lower() in missing:
+                raise TwoReadings(
+                    OPEN_PARAMETER, f"tool '{name}' has a parameter without its end"
+                )
+    if schema.get("additionalProperties", False) is not False or any(
+        key in schema for key in _OPEN_SCHEMA_KEYS
+    ):
+        return
+    if any(key not in declared for key in list(arguments)[1:]):
+        raise TwoReadings(
+            UNDECLARED,
+            f"tool '{name}' has an undeclared parameter",
+            tuple(map(str, declared)),
+        )
 
 
 @dataclass
@@ -94,6 +142,7 @@ class _Refusal:
     code: str
     detail: str
     at_end: bool = False
+    declared: tuple[str, ...] = ()
 
 
 @dataclass
@@ -106,20 +155,31 @@ class NativeTurn:
     # The exact number of lost calls is not known.
     at_least: bool = False
     reason: str | None = None
+    # With UNDECLARED: the parameters that the tool has.
+    declared: tuple[str, ...] = ()
     # For the log and the counters: never text of the model but a tool name.
     detail: str | None = None
     # The first sent call that does not agree with its schema, if any.
     mismatch: str | None = None
 
 
-def _names_a_tag_at_most(value: str) -> bool:
-    """True when a value is free of tool tags, or only mentions one."""
-    tags = TAG_RE.finditer(value)
-    first = next(tags, None)
+def _has_one_reading(value: str, tag_re: re.Pattern[str] = _NATIVE_TAG_RE) -> bool:
+    """True when a value has no tool tags but closing tags of XML elements, or
+    only mentions one tag.
+
+    ``</parameter>`` and ``</function>`` alone are safe: the reader ends a
+    value at the first ``</parameter>`` that stands before the next element
+    of the call, so none of them stands there inside the value."""
+    first = None
+    count = 0
+    for tag in tag_re.finditer(value):
+        count += 1
+        if first is None and tag.group().lower() not in _XML_CLOSERS:
+            first = tag
+        if first is not None and count > 1:
+            return False
     if first is None:
         return True
-    if next(tags, None) is not None:
-        return False
     if "tool_call" in first.group().lower():
         return True
     # A parameter or function tag that begins a line looks like structure.
@@ -210,7 +270,7 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
                 at_end=not closed,
             )
         value, end = read
-        if not _names_a_tag_at_most(text[position:end]):
+        if not _has_one_reading(text[position:end]):
             return _Refusal(start, MARKUP_IN_VALUE, "tool-call markup in a value")
         call = _json_call(value)
         if call is None:
@@ -246,13 +306,16 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
                 at_end=not closed,
             )
         value, end = read
-        if not _names_a_tag_at_most(text[position:end]):
+        if not _has_one_reading(text[position:end]):
             return _Refusal(start, MARKUP_IN_VALUE, "tool-call markup in a value")
         return _close_block(
             text, _Block(start, end, name, value), needs_function=True
         )
 
-    parameter_re = _PARAMETER_RE if function.group(1) else _NAMED_PARAMETER_RE
+    if function.group(1):
+        parameter_re, tag_re = _PARAMETER_RE, _NATIVE_TAG_RE
+    else:
+        parameter_re, tag_re = _NAMED_PARAMETER_RE, _NAMED_TAG_RE
     pairs: list[tuple[str, str]] = []
     while (parameter := parameter_re.match(text, position)) is not None:
         key, value_start = parameter.group(1), parameter.end()
@@ -269,7 +332,7 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
                 break
         if value_end < 0:
             if closer is None:
-                markup = not _names_a_tag_at_most(text[value_start:])
+                markup = not _has_one_reading(text[value_start:], tag_re)
                 return _Refusal(
                     start,
                     MARKUP_IN_VALUE if markup else UNCLOSED,
@@ -280,7 +343,7 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
                 start, UNREADABLE, f"tool '{name}' contains text outside parameters"
             )
         value = text[value_start:value_end]
-        if not _names_a_tag_at_most(value):
+        if not _has_one_reading(value, tag_re):
             return _Refusal(start, MARKUP_IN_VALUE, "tool-call markup in a value")
         # Exactly the one newline that the template writes on each side (#691).
         value = value[:-1] if value.endswith("\n") else value
@@ -299,8 +362,18 @@ def read_block(text: str, start: int) -> _Block | _Refusal:
             else f"tool '{name}' contains unwrapped parameter text",
             at_end=at_end,
         )
-    block = _Block(start, position, name, pairs, can_be_cut=bool(pairs))
-    return _close_block(text, block, needs_function=True)
+    block = _close_block(
+        text,
+        _Block(start, position, name, pairs, can_be_cut=bool(pairs)),
+        needs_function=True,
+    )
+    if isinstance(block, _Block) and block.repaired and pairs:
+        # The reply ends at the last closing tag that was read. That tag can
+        # belong to an XML element inside the value.
+        value = pairs[-1][1]
+        if len(_XML_PARAMETER_RE.findall(value)) > value.count("</parameter>"):
+            return _Refusal(start, MARKUP_IN_VALUE, "tool-call markup in a value")
+    return block
 
 
 def native_block_end(text: str, start: int) -> tuple[int | None, bool]:
@@ -317,7 +390,7 @@ def _has_orphan_closer(text: str) -> bool:
     depth = {"tool_call": 0, "function": 0, "parameter": 0}
     for tag in TAG_RE.finditer(text):
         name = tag.group().lower()
-        kind = name.strip("</>= \t\r\n\f\v")
+        kind = _TAG_KIND_RE.search(name).group()
         depth[kind] += -1 if name.startswith("</") else 1
         if depth[kind] < 0:
             return True
@@ -327,6 +400,7 @@ def _has_orphan_closer(text: str) -> bool:
 def _count_calls(text: str, position: int) -> tuple[int, bool]:
     """(calls begun from ``position`` on, whether that is only a minimum)."""
     count = 0
+    at_least = False
     while (opener := _OPEN_RE.search(text, position)) is not None:
         block = read_block(text, opener.start())
         if isinstance(block, _Block):
@@ -338,9 +412,17 @@ def _count_calls(text: str, position: int) -> tuple[int, bool]:
         if block.code == MARKUP_IN_VALUE:
             return count, True
         if block.at_end:
-            return count, _OPEN_RE.search(text, opener.end()) is not None
+            return count, (
+                at_least or _OPEN_RE.search(text, opener.end()) is not None
+            )
         position = opener.end()
-    return count, False
+        close = _CLOSE_TAG_RE.search(text, position)
+        if block.code != UNCLOSED and close is not None:
+            # An opener inside this block can be a call or a part of a value.
+            inner = NATIVE_OPENER_RE.search(text, position, close.start())
+            at_least = at_least or inner is not None
+            position = close.end()
+    return count, at_least
 
 
 def read_native_turn(
@@ -353,8 +435,8 @@ def read_native_turn(
     """Read ``text`` from its first native opener to the end of the turn.
 
     ``model_ended`` is False when something else than the end token of the
-    model ended the turn (a stop string, the token limit, a cancel): the
-    closing tags that show a cut value can then be missing.
+    model ended the turn (a stop string, the token limit, a cancel): no call
+    from the first one with a value on is then sent.
     """
     first = NATIVE_OPENER_RE.search(text)
     if first is None:
@@ -362,8 +444,10 @@ def read_native_turn(
     turn = NativeTurn(before=text[: first.start()])
     blocks: list[_Block] = []
     refusal: _Refusal | None = None
-    if (broken := _OPEN_RE.search(turn.before)) and _CLOSE_TAG_RE.search(
-        turn.before, broken.end()
+    # Prose can name the tags in inline code.
+    prose = _INLINE_CODE_RE.sub(lambda code: " " * len(code.group()), turn.before)
+    if (broken := _OPEN_RE.search(prose)) and _CLOSE_TAG_RE.search(
+        prose, broken.end()
     ):
         # A whole block in front of the first call that is no call.
         turn.before = text[: broken.start()]
@@ -380,10 +464,6 @@ def read_native_turn(
                 refusal = _Refusal(start, TEXT_BETWEEN, "text between tool calls")
             elif _has_orphan_closer(text[start:]):
                 refusal = _Refusal(start, MARKUP_IN_VALUE, "orphan closing tags")
-            elif not model_ended and blocks and blocks[-1].can_be_cut:
-                refusal = _Refusal(
-                    blocks.pop().start, CUT_REPLY, "the reply was cut off"
-                )
             else:
                 turn.after = text[start:]
             break
@@ -395,10 +475,8 @@ def read_native_turn(
             break
         try:
             name, arguments, mismatch = convert(block.name, block.raw)
-        except UndeclaredParameter:
-            refusal = _Refusal(
-                start, UNDECLARED, f"tool '{block.name}' has an undeclared parameter"
-            )
+        except TwoReadings as exc:
+            refusal = _Refusal(start, exc.code, exc.detail, declared=exc.declared)
             break
         if block.repaired and (not repair_unclosed or mismatch):
             refusal = _Refusal(start, UNCLOSED, mismatch or "unclosed <tool_call> block")
@@ -408,17 +486,30 @@ def read_native_turn(
         turn.mismatch = turn.mismatch or mismatch
         position = block.end
 
+    if not model_ended:
+        # The closing tags that show a cut value can be missing, so no call
+        # from the first one with a value on is safe.
+        for index, block in enumerate(blocks):
+            if block.raw:
+                refusal = refusal or _Refusal(block.start, CUT_REPLY, "")
+                refusal.start = block.start
+                turn.after = ""
+                del blocks[index:]
+                break
+        if refusal is not None:
+            refusal.code = CUT_REPLY
+            refusal.detail = refusal.detail or "the reply was cut off"
+            refusal.declared = ()
     if refusal is None:
         return turn
     start = refusal.start
     turn.reason, turn.detail = refusal.code, refusal.detail
-    if refusal.code == TEXT_BETWEEN and not model_ended and blocks:
-        if blocks[-1].can_be_cut:
-            start = blocks.pop().start
-    if _has_orphan_closer(text[refusal.start :]):
+    turn.declared = refusal.declared
+    orphan = _has_orphan_closer(text[refusal.start :])
+    if orphan and model_ended:
         # Some value before this point was cut. The first block with a value
         # can be that block, so no block from there on is safe.
-        turn.reason = MARKUP_IN_VALUE
+        turn.reason, turn.declared = MARKUP_IN_VALUE, ()
         for index, block in enumerate(blocks):
             if block.can_be_cut:
                 start = block.start
@@ -427,20 +518,36 @@ def read_native_turn(
     del turn.calls[len(blocks) :]
     if not turn.calls:
         turn.mismatch = None
-    if turn.reason == MARKUP_IN_VALUE:
+    if turn.reason == MARKUP_IN_VALUE or orphan:
+        # All the text from there on can be one call.
         turn.lost, turn.at_least = 1, True
     else:
         turn.lost, turn.at_least = _count_calls(text, start)
         turn.lost = max(1, turn.lost)
-        turn.at_least = turn.at_least or turn.reason == UNDECLARED
+        turn.at_least = turn.at_least or turn.reason in (
+            UNDECLARED,
+            OPEN_PARAMETER,
+        )
     return turn
 
 
-def lost_calls_in_reasoning(text: str, *, answered: bool) -> int:
+def calls_left_in_reasoning(text: str, names: Collection[str]) -> int:
+    """How many whole blocks of a declared tool stand in the reasoning."""
+    declared = {name.lower() for name in names}
+    return sum(
+        (block.group(1) or block.group(2)).lower() in declared
+        for block in _BLOCK_IN_TEXT_RE.finditer(text)
+    )
+
+
+def lost_calls_in_reasoning(
+    text: str, *, answered: bool, closed: bool = False
+) -> int:
     """Whole blocks that stayed in the reasoning, but were possibly calls.
 
     A block with text behind it is an example. It counts only when the turn
-    then gave no answer and no call.
+    then gave no answer and no call. With ``closed``, "</think>" ended the
+    reasoning, so a block at its end is a draft of what followed.
     """
     blocks = list(_BLOCK_IN_TEXT_RE.finditer(text))
     if not blocks:
@@ -448,7 +555,7 @@ def lost_calls_in_reasoning(text: str, *, answered: bool) -> int:
     lost = 0
     for block in blocks:
         rest = text[block.end() : block.end() + 256].lstrip()
-        if not rest or _OPEN_RE.match(rest):
+        if (not rest or _OPEN_RE.match(rest)) and not (closed and answered):
             lost += 1
     if not lost and (
         not answered

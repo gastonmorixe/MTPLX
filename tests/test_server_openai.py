@@ -7327,6 +7327,7 @@ def test_early_tool_cancel_survives_a_producer_gap_longer_than_the_queue_poll(
         "</function>\n"
         "</tool_call>"
         " trailing text that should not stream\n"
+        "a second line, so that the server can stop\n"
     )
     tokens = [ord(char) for char in text]
 

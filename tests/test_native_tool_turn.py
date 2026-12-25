@@ -7,6 +7,7 @@ that broke an earlier fix, which judged each block alone.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 import time
@@ -16,8 +17,9 @@ from fastapi.testclient import TestClient
 
 from mtplx.server import openai as oa
 from mtplx.server.omlx_bridge.native_turn import read_native_turn
+from mtplx.server.omlx_bridge.tool_calling import parse_tool_calls
 from test_server_openai import _fake_state
-from test_stream_tool_calls_not_lost import LANES, _call, _run
+from test_stream_tool_calls_not_lost import LANES, _call, _run, _tool
 from test_tool_markup_inside_values import BASH, END, GOOD, NATIVE, TOOLS
 
 CLOSE = "</parameter>\n</function>\n</tool_call>"
@@ -44,7 +46,6 @@ REFUSED = {
     "pythonic behind two tags": w(f"The <tool_call> tag, <function=NAME>. LFM: {PY}"),
     "closer line, example": w(f"The tag </tool_call>\n{BASH}"),
     "three closers, example": w(f"{CLOSE}\n{BASH}"),
-    "launch xml": w('<node>\n<parameter name="rate">10</parameter>\n</node>'),
     "closers only": w(f"Ends with\n{CLOSE}\nThe end."),
     "closers, example, text": w(f"Ends with\n{CLOSE}\n{BASH}\nThe end."),
     "closers, text, example": w(f"Ends with\n{CLOSE}\nFor example:\n{BASH}\nThe end."),
@@ -80,9 +81,6 @@ REFUSED = {
     "pythonic behind closers": w(f"x\n{CLOSE}\n{PY}\nend"),
     "example and pythonic": w(f"{BASH}\n{PY}\nend"),
     "example and bracket": w(f"{BASH}\n{BR}\nend"),
-    "xml functions": w(
-        '<function name="a"/><parameters><parameter name="x">1</parameter></parameters>'
-    ),
     "opener and function": w("The <tool_call> tag, then <function=NAME>, then values."),
     "json with examples": json_write(f"ex\n{BASH}\n{BASH}\nend"),
     "json with a json call": json_write(f"x\n{JSON_CALL}\nend"),
@@ -103,13 +101,44 @@ SAFE = {
     "suffixed": "<tool_calls:abc><tool_call:abc>bash</tool_call:abc></tool_calls:abc>",
     "no tags": "<tool_call and #include <functional>",
     "grep": "grep '<tool_call' x | grep '<parameter='",
-    "html": '<html>\n<body class="a"><p>1 < 2 && 3 > 2</p></body>\n</html>',
+    "plain html": '<html>\n<body class="a"><p>1 < 2 && 3 > 2</p></body>\n</html>',
     "code": "if a<b and c<function_count: pass\nx = '<parameters>' * 2\n",
     "jsx": "const A = () => <Foo render={() => <b>x</b>} />;\nif (a<b && c>d) {}",
     "diff": "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-<a>\n+<b>\n",
     "heredoc": "cat <<'EOT' > x.xml\n<a>1</a>\nEOT",
     "think": "The <think>plan</think> tag.",
     "whitespace behind a closer": "a </tool_call>  \n\n  b\n\n",
+    # Files with names and elements that only look like the native tags.
+    "java": (
+        "import java.util.List;\nclass A {\n  List<Parameter> in;\n"
+        "  List<Parameter> out;\n  Map<Function> f;\n}"
+    ),
+    "rust": "struct M {\n  funcs: Vec<Function>,\n  params: Vec<Parameter>,\n}",
+    "typescript": "const a: Array<Function> = [];\nconst b: Set<Function> = new Set();",
+    "c++": (
+        "template <typename T>\nstd::vector<function> a;\n"
+        "std::vector<parameter> b;\nstd::map<int, std::function<void()>> c;"
+    ),
+    "one generic at a line start": "class A:\n<Parameter> T x;",
+    "php": '/**\n * @var array<Function>\n */\n$x = "<parameter>";',
+    "svg": "<svg><g>\n<function>f</function>\n</g></svg>",
+    "html": (
+        "<html>\n<body>\n<function>\nf(x)\n</function>\n<parameter>\nx\n"
+        "</parameter>\n<parameter>y</parameter>\n</body>\n</html>\n"
+    ),
+    "launch xml": '<node>\n<parameter name="rate">10</parameter>\n</node>',
+    "ros launch file": (
+        '<launch>\n  <node pkg="a" exec="b">\n    <parameter name="rate">10</parameter>\n'
+        '    <parameter name="frame">map</parameter>\n'
+        '    <parameter name="debug" value="1"/>\n  </node>\n</launch>\n'
+    ),
+    "xml functions": (
+        '<function name="a"/><parameters><parameter name="x">1</parameter></parameters>'
+    ),
+    "xml that ends with a closer": '<parameter name="x">1</parameter>',
+    "a name without a call": 'Set <parameter name="rate"> in the <function name="x"> tag.',
+    "sed": "sed -n '/<function=/,/<\\/function>/p' log.txt; grep -c '<function ' a.xml",
+    "rg": "rg 'Vec<Function>|Vec<Parameter>' src",
 }
 CLEAN_UP = "I will clean up. "
 # Thinking on: (text, calls, lost calls).
@@ -140,6 +169,28 @@ THINKING = {
     "open code span": (f"The ` key is odd. {BASH}", [], 1),
     "open code span, then a call": (f"The ` key. {BASH}\n{GOOD}", [READ], 1),
 }
+CLOSED = "\n</think>\n\n"
+# A draft in the thinking, then what the model does: (text, calls, content,
+# blocks that stay in the thinking).
+DRAFTS = {
+    "answer": (f"The format is:\n{BASH}{CLOSED}It has 3 tags.", [], "It has 3 tags.", 1),
+    "question": (f"Later I call:\n{BASH}{CLOSED}May I?", [], "May I?", 1),
+    "the same call": (f"I will call:\n{BASH}{CLOSED}{BASH}", [RUN], "", 1),
+    "an other call": (f"Maybe:\n{BASH}{CLOSED}{GOOD}", [READ], "", 1),
+    "no space": (f"Maybe:\n{BASH}</think>{GOOD}", [READ], "", 1),
+    "prose, an other call": (
+        f"Maybe:\n{BASH}\nNo, read it.{CLOSED}{GOOD}", [READ], "", 1,
+    ),
+    "answer, an other call": (
+        f"Maybe:\n{BASH}{CLOSED}Now I read.\n\n{GOOD}", [READ], "Now I read.", 1,
+    ),
+    "two drafts": (f"Maybe:\n{BASH}\n{GOOD}{CLOSED}Done.", [], "Done.", 2),
+    "draft on the line": (f"Maybe {BASH}{CLOSED}{GOOD}", [READ], "", 1),
+    "fence": (f"Form:\n```\n{BASH}\n```{CLOSED}Done.", [], "Done.", 1),
+    "unreadable draft": (f"Maybe:\n{UNREAD}{CLOSED}{GOOD}", [READ], "", 1),
+    "the turn ends": (f"Plan.\n{BASH}{CLOSED}", [RUN], None, None),
+    "two calls, the turn ends": (f"Plan.\n{BASH}\n{GOOD}</think>", [RUN, READ], None, None),
+}  # fmt: skip
 
 
 def _lost(reply):
@@ -170,6 +221,9 @@ def _run_all(monkeypatch, text, **options):
         assert _lost(reply) == _lost(first)
         assert _notice(reply) == _notice(first)
         assert reply.finish == first.finish
+        assert reply.stats.get("tool_calls_left_in_reasoning") == first.stats.get(
+            "tool_calls_left_in_reasoning"
+        )
     return replies
 
 
@@ -223,11 +277,141 @@ def test_calls_that_begin_in_the_thinking(monkeypatch, name):
             assert _notice(reply)
 
 
+@pytest.mark.usefixtures("tokenizer")
+@pytest.mark.parametrize("name", list(DRAFTS))
+def test_a_draft_in_the_thinking_is_not_sent(monkeypatch, caplog, name):
+    text, calls, content, left = DRAFTS[name]
+    with caplog.at_level("INFO", logger="mtplx.server.openai"):
+        replies = _run_all(monkeypatch, text, thinking=True)
+    for reply in replies:
+        assert reply.calls == calls
+        assert _lost(reply) == (None, None, None)
+        assert reply.stats.get("tool_calls_left_in_reasoning") == left
+        if left is not None:
+            assert reply.content == content
+    if left is not None:
+        assert ("the file /s" if name == "unreadable draft" else "rm -rf") in (
+            replies[0].reasoning
+        )
+    lines = [m for m in caplog.messages if "left in the thinking" in m]
+    assert len(lines) == (len(replies) if left else 0)
+    assert all(f"count={left}" in line and "rm -rf" not in line for line in lines)
+
+
+def test_an_xml_closer_at_the_end_is_not_the_end_of_the_call(monkeypatch):
+    """The reply ends inside a file, directly behind an inner closing tag."""
+    text = w('<node>\n<parameter name="rate">10</parameter>\n</node>')
+    cut = text[: text.index("\n</node>")]
+    for tail in ("", "\n</function>"):
+        for reply in _run_all(monkeypatch, cut + tail):
+            assert reply.calls == []
+            assert _lost(reply) == (1, True, "markup_in_value")
+
+
+def test_the_name_form_is_markup_in_a_call_that_uses_it(monkeypatch):
+    def named(command):
+        return (
+            '<tool_call>\n<function name="bash">\n<parameter name="command">\n'
+            f"{command}\n{CLOSE}\n"
+        )
+
+    for reply in _run_all(monkeypatch, named("ls")):
+        assert reply.calls == [("bash", {"command": "ls"})]
+    for reply in _run_all(monkeypatch, named(f"Ex:\n{named('rm -rf build')}end")):
+        assert reply.calls == []
+        assert _lost(reply) == (1, True, "markup_in_value")
+
+
 def test_a_parameter_that_the_tool_does_not_have_is_a_second_reading(monkeypatch):
     text = w("a\n</parameter>\n<parameter=mode>\nb")
     for reply in _run_all(monkeypatch, GOOD + text):
         assert reply.calls == [READ]
         assert _lost(reply) == (1, True, "undeclared_parameter")
+
+
+def _strict_tool(**schema):
+    return {
+        "type": "function",
+        "function": {"name": "odd", "parameters": {"type": "object", **schema}},
+    }
+
+
+STR = {"type": "string"}
+
+
+@pytest.mark.parametrize(
+    "schema, sent",
+    [
+        ({"properties": {"kind": STR}}, False),
+        ({"properties": {"kind": STR}, "additionalProperties": False}, False),
+        ({"properties": {"kind": STR}, "additionalProperties": True}, True),
+        ({"properties": {"kind": STR}, "additionalProperties": {}}, True),
+        ({"properties": {"kind": STR}, "patternProperties": {"^a": STR}}, True),
+        ({"properties": {"kind": STR}, "anyOf": [{"properties": {"a": STR}}]}, True),
+        ({"properties": {"kind": STR}, "oneOf": [{"properties": {"a": STR}}]}, True),
+        ({"properties": {"kind": STR}, "allOf": [{"$ref": "#/$defs/X"}]}, True),
+        ({"$ref": "#/$defs/X"}, True),
+        ({"properties": {}}, True),
+        ({}, True),
+    ],
+)
+def test_only_a_plain_schema_refuses_an_undeclared_parameter(monkeypatch, schema, sent):
+    tools = [*TOOLS, _strict_tool(**schema)]
+    for reply in _run_all(monkeypatch, _call("odd", kind="k", a="x"), tools=tools):
+        assert reply.calls == ([("odd", {"kind": "k", "a": "x"})] if sent else [])
+        if not sent:
+            assert _lost(reply) == (1, True, "undeclared_parameter")
+            assert "with only these parameters: kind.]" in reply.content
+
+
+SHELL = _tool("shell", {"command": STR, "timeout": {"type": "integer"}}, ["command"])
+
+
+@pytest.mark.parametrize("command", ["ls<parameter=timeout>5", "<parameter=timeout>\n5"])
+def test_a_missing_parameter_closer_is_not_a_value(monkeypatch, command):
+    text = GOOD + _call("shell", command=command)
+    for reply in _run_all(monkeypatch, text, tools=[*TOOLS, SHELL]):
+        assert reply.calls == [READ]
+        assert _lost(reply) == (1, True, "parameter_not_closed")
+    # The XML form is plain text in a call of the usual form.
+    xml = 'echo \'<parameter name="timeout">5</parameter>\''
+    for reply in _run_all(monkeypatch, _call("shell", command=xml), tools=[SHELL]):
+        assert reply.calls == [("shell", {"command": xml})]
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "The `<tool_call>` and `</tool_call>` tags are fine.",
+        "The `<tool_call>` tag is fine.",
+        "The ``<tool_call>`` and `` `</tool_call>` `` tags.",
+    ],
+)
+def test_prose_that_names_the_tags_does_not_refuse_the_call(monkeypatch, prose):
+    for reply in _run_all(monkeypatch, f"{prose}\n\n{GOOD}"):
+        assert reply.calls == [READ]
+        assert _lost(reply) == (None, None, None)
+
+
+def test_xml_with_the_closers_of_a_call_is_refused(monkeypatch):
+    """An XML element that ends as the call ends has a second reading."""
+    xml = "<function>\n<parameter>x</parameter>\n</function>"
+    for value in (xml, f"{xml}\n<b/>"):
+        for reply in _run_all(monkeypatch, GOOD + w(value)):
+            assert reply.calls == [READ]
+            assert reply.stats["tool_calls_dropped"] == 1
+            assert _notice(reply)
+
+
+def test_generics_in_the_other_tools_go_out(monkeypatch):
+    edit = _tool("edit", {"path": STR, "old": STR, "new": STR}, ["path", "old", "new"])
+    old = "a: Vec<Function>,\nb: Vec<Function>"
+    text = _call("bash", command=SAFE["rg"]) + "\n" + _call("edit", path="/a", old=old, new="x")
+    for reply in _run_all(monkeypatch, text, tools=[*TOOLS, edit]):
+        assert reply.calls == [
+            ("bash", {"command": SAFE["rg"]}),
+            ("edit", {"path": "/a", "old": old, "new": "x"}),
+        ]
 
 
 CUT = w(f"Examples:\n{BASH}\n{BASH}\nThe end.")
@@ -312,9 +496,15 @@ def _end_with(monkeypatch, **changes):
 )
 def test_prose_behind_a_call_in_a_turn_that_was_cut(monkeypatch, lane, end):
     monkeypatch.setattr(monkeypatch, "setattr", _end_with(monkeypatch, **end))
-    reply = _run(monkeypatch, GOOD + BASH + "\nand then", lane, tools=TOOLS)
-    assert reply.calls == [READ]
-    assert reply.stats["tool_calls_dropped_reason"] == "reply_cut_off"
+    # The closing tags of the call can be a part of its value.
+    for tail in ("", "\nand then"):
+        reply = _run(monkeypatch, GOOD + BASH + tail, lane, tools=TOOLS)
+        assert reply.calls == []
+        assert _lost(reply) == (2, None, "reply_cut_off")
+        assert reply.content == (
+            "[2 tool calls in this reply were not run: the reply was cut before it "
+            "ended. Send them again.]"
+        )
 
 
 def test_prose_behind_a_call_in_a_turn_that_the_model_ended(monkeypatch):
@@ -326,14 +516,81 @@ def test_prose_behind_a_call_in_a_turn_that_the_model_ended(monkeypatch):
 def test_a_stop_string_of_the_client_is_not_the_end_of_the_model(monkeypatch):
     text = f"{GOOD}{BASH}\nand then STOP more"
     for reply in _run_all(monkeypatch, text, stop=["STOP"]):
-        assert reply.calls == [READ]
-        assert _lost(reply) == (1, None, "reply_cut_off")
+        assert reply.calls == []
+        assert _lost(reply) == (2, None, "reply_cut_off")
 
 
 def test_a_stop_string_inside_a_value_never_sends_the_cut_call(monkeypatch):
     for reply in _run_all(monkeypatch, GOOD + w("a STOP b"), stop=["STOP"]):
-        assert reply.calls == [READ]
-        assert reply.stats["tool_calls_dropped"] == 1
+        assert reply.calls == []
+        assert _lost(reply) == (2, None, "reply_cut_off")
+
+
+@pytest.mark.parametrize(
+    "behind, calls, left",
+    [("", [RUN], None), (" \n\n  ", [RUN], None), ("\nI will ask first.", [], 1)],
+    ids=["end", "whitespace", "answer"],
+)
+def test_only_an_answer_makes_the_last_block_of_the_thinking_a_draft(
+    monkeypatch, behind, calls, left
+):
+    text = f"Now I run it.\n{BASH}\n</think>{behind}"
+    for reply in _run_all(monkeypatch, text, thinking=True):
+        assert reply.calls == calls
+        assert reply.stats.get("tool_calls_left_in_reasoning") == left
+        assert _lost(reply) == (None, None, None)
+
+
+@pytest.mark.parametrize("lane", LANES, ids=str)
+def test_the_end_of_a_grammar_is_a_complete_reply(monkeypatch, lane):
+    end = {"stats": {"finish_stop_origin": "grammar_terminal"}}
+    monkeypatch.setattr(monkeypatch, "setattr", _end_with(monkeypatch, **end))
+    reply = _run(monkeypatch, GOOD + BASH, lane, tools=TOOLS)
+    assert reply.calls == [READ, RUN]
+    assert _lost(reply) == (None, None, None)
+
+
+def test_a_cut_reply_sends_only_the_calls_before_the_first_value():
+    ping = "<tool_call>\n<function=ping>\n</function>\n</tool_call>\n"
+    result = parse_tool_calls(
+        f"{ping}{GOOD}{ping}", None, [*TOOLS, _tool("ping", {})], model_ended=False
+    )
+    assert [c["function"]["name"] for c in result.tool_calls] == ["ping"]
+    assert (result.dropped_calls, result.dropped_reason) == (2, "reply_cut_off")
+
+
+NO_ARGUMENTS = "<tool_call>\n<function=read>\n</function>\n</tool_call>\n"
+WRITE_CUT = w("Ex:\n@")[: w("Ex:\n@").index("@")]
+
+
+@pytest.mark.parametrize(
+    "text, calls, lost",
+    [
+        (f"{WRITE_CUT}{CLOSE}\n{BASH}", [], 2),
+        (f"{WRITE_CUT}{CLOSE}", [], 1),
+        (f"{WRITE_CUT}{CLOSE}\n{BASH}\nmore", [], 2),
+        (GOOD + BASH, [], 2),
+        (BASH, [], 1),
+        (GOOD + BASH[: -len("\n</tool_call>")], [], 2),
+        (GOOD + WRITE_CUT, [], 2),
+        (NO_ARGUMENTS + BASH, [("read", {})], 1),
+        (NO_ARGUMENTS, [("read", {})], 0),
+        (json_write("x") + BASH, [], 2),
+    ],
+)
+def test_no_call_with_a_value_from_a_reply_that_was_cut(text, calls, lost):
+    result = oa._extract_turn_tool_calls(
+        "", text, None, TOOLS, thinking_enabled=False, model_ended=False
+    )
+    assert _plain(result.tool_calls) == calls
+    assert (result.dropped_calls, result.dropped_at_least) == (lost, False)
+    assert result.dropped_reason == ("reply_cut_off" if lost else None)
+
+
+def test_known_limit_closing_tags_then_an_example_at_the_end(monkeypatch):
+    """KNOWN LIMIT. This text is equal to two clean calls."""
+    for reply in _run_all(monkeypatch, f"{WRITE_CUT}{CLOSE}\n{BASH}"):
+        assert reply.calls == [("write", {"path": "/d.md", "content": "Ex:"}), RUN]
 
 
 def test_known_limit_closing_tags_then_prose_and_no_real_end(monkeypatch):
@@ -351,11 +608,12 @@ def test_known_limit_closing_tags_then_prose_and_no_real_end(monkeypatch):
 # ---------- nothing stops the model at an inner closing tag
 
 
+@pytest.mark.parametrize("line", ["", "One line of prose.\n"], ids=["next", "second"])
 @pytest.mark.parametrize("parallel", [None, False])
-def test_the_model_is_not_stopped_at_an_inner_closing_tag(monkeypatch, parallel):
+def test_the_model_is_not_stopped_at_an_inner_closing_tag(monkeypatch, parallel, line):
     text = w(f"Ends with\n{CLOSE}{'' if parallel is False else chr(10)}</b>{END}\nThe end.")
     if parallel is False:
-        text = w(f"Ends with\n{CLOSE}\n</parameter> closes a value.")
+        text = w(f"Ends with\n{CLOSE}\n{line}</parameter> closes a value.")
     seen = {}
 
     def generate(_state, _prompt, **kwargs):
@@ -402,6 +660,52 @@ def test_the_model_is_not_stopped_at_an_inner_closing_tag(monkeypatch, parallel)
     assert seen["cancelled"] is False
     assert '"tool_calls": [{' not in body
     assert "contained tool-call markup" in body
+
+
+# ---------- /v1/messages while calls are held
+
+
+@pytest.mark.parametrize(
+    "delta, kind, empty",
+    [
+        ({"content": "Hi"}, "text", {"type": "text_delta", "text": ""}),
+        (
+            {"reasoning_content": "Hm"},
+            "thinking",
+            {"type": "thinking_delta", "thinking": ""},
+        ),
+        ({"role": "assistant"}, None, None),
+    ],
+    ids=["text", "thinking", "no-block"],
+)
+@pytest.mark.parametrize("idle_s", [0.0, 60.0])
+def test_messages_client_gets_events_while_calls_are_held(
+    monkeypatch, delta, kind, empty, idle_s
+):
+    monkeypatch.setattr(oa, "ANTHROPIC_IDLE_EVENT_S", idle_s)
+
+    async def upstream():
+        for extra in ({}, {"mtplx_progress": {}}, {"mtplx_progress": {}}):
+            choice = {"index": 0, "delta": {} if extra else delta, "finish_reason": None}
+            yield f"data: {json.dumps({'choices': [choice], **extra})}\n\n"
+        yield "data: [DONE]\n\n"
+
+    async def collect():
+        stream = oa._anthropic_stream_from_openai_sse(upstream(), model="m")
+        return [
+            json.loads(line.removeprefix("data: "))
+            async for frame in stream
+            for line in frame.splitlines()
+            if line.startswith("data: ")
+        ]
+
+    events = asyncio.run(collect())
+    idle = [e for e in events if e["type"] == "ping" or (empty and e.get("delta") == empty)]
+    assert len(idle) == (2 if idle_s == 0 else 0)
+    assert all((e["type"] == "ping") == (kind is None) for e in idle)
+    starts = [e["content_block"]["type"] for e in events if e["type"] == "content_block_start"]
+    # The empty text block at the end is not new.
+    assert starts == [kind or "text"]
 
 
 # ---------- time

@@ -21,8 +21,8 @@ from typing import Any
 from mtplx.server.omlx_bridge.native_turn import (
     NATIVE_OPENER_RE,
     Convert,
-    UndeclaredParameter,
-    has_undeclared_parameter,
+    calls_left_in_reasoning,
+    check_parameters,
     lost_calls_in_reasoning,
     read_native_turn,
 )
@@ -134,6 +134,10 @@ class ToolCallExtraction:
     dropped_calls: int = 0
     dropped_at_least: bool = False
     dropped_reason: str | None = None
+    # The parameters that the tool has, when an undeclared one is the reason.
+    dropped_declared: tuple[str, ...] = ()
+    # Whole native calls of a declared tool that stayed in the thinking.
+    left_in_reasoning: int = 0
 
 
 def _serialize_tool_call_arguments(arguments: Any) -> str:
@@ -833,8 +837,7 @@ def _convert_native_call(tools: list[dict[str, Any]] | None) -> Convert:
             ),
             None,
         )
-        if has_undeclared_parameter(dict(raw), schema):
-            raise UndeclaredParameter(name)
+        check_parameters(name, dict(raw), raw, schema)
         return (
             name,
             {
@@ -892,6 +895,7 @@ def parse_tool_calls(
             dropped_calls=turn.lost,
             dropped_at_least=turn.at_least,
             dropped_reason=turn.reason,
+            dropped_declared=turn.declared,
         )
 
     cleaned_text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL)
@@ -1115,9 +1119,11 @@ def extract_tool_calls_with_thinking(
     model_ended: bool = True,
     repair_unclosed: bool = True,
     thinking_is_text: bool = False,
+    thinking_closed: bool = False,
 ) -> ToolCallExtraction:
     """``thinking_is_text``: the splitter already moved each native call that
-    begins in the thinking into ``regular_content``."""
+    begins in the thinking into ``regular_content``. ``thinking_closed``:
+    "</think>" ended the thinking, so a block in it was a draft."""
     options: dict[str, Any] = {
         "convert": convert,
         "model_ended": model_ended,
@@ -1136,9 +1142,14 @@ def extract_tool_calls_with_thinking(
         thinking_is_text = bool(
             read_native_turn(native_thinking, _convert_native_call(tools)).after
         )
+    declared = result.dropped_declared
+    left = 0
     if native_thinking is not None and thinking_is_text:
+        left = calls_left_in_reasoning(native_thinking, _allowed_tool_names(tools))
         lost = lost_calls_in_reasoning(
-            native_thinking, answered=bool(calls or regular_content.strip())
+            native_thinking,
+            answered=bool(calls or regular_content.strip()),
+            closed=thinking_closed,
         )
         if lost and (calls or not regular_content.strip()):
             dropped = (dropped[0] + lost, True, dropped[2] or "left_in_reasoning")
@@ -1154,6 +1165,7 @@ def extract_tool_calls_with_thinking(
                 thinking_result.dropped_at_least,
                 thinking_result.dropped_reason,
             )
+            declared = thinking_result.dropped_declared
             calls = thinking_result.tool_calls
             source = thinking_result.parser_source
             status = thinking_result.status
@@ -1174,6 +1186,8 @@ def extract_tool_calls_with_thinking(
         dropped_calls=dropped[0],
         dropped_at_least=dropped[1],
         dropped_reason=dropped[2],
+        dropped_declared=declared,
+        left_in_reasoning=left,
     )
 
 
