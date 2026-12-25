@@ -1708,10 +1708,15 @@ def test_a_call_with_a_spaced_tag_in_a_sentence_is_reported(monkeypatch, tag, be
             if len(reply.calls) == 2:  # A stream reads the native form, as before.
                 assert make is w and "\n" not in tag and lane[0] == "stream"
                 assert reply.calls == [("write", {"path": "/d.md", "content": "x"}), READ]
+                # A notice would make the model send the write again.
+                assert _lost(reply) == (None, None, None)
+                assert "not run" not in reply.content
                 continue
             assert reply.calls == [READ]
-            assert _lost(reply)[0] == 1
-            assert _reported(reply)
+            # A JSON object in a sentence is an example: a notice would make
+            # the model run it.
+            assert _lost(reply)[0] == (1 if make is w else None)
+            assert _reported(reply) == (make is w)
         # A call in the value of such a call is an example.
         inner = make(f"see\n{BASH}\nend").replace("<tool_call>", tag, 1)
         text = f"{before or ''}I write it now. {inner}\n{GOOD}"
@@ -1719,7 +1724,24 @@ def test_a_call_with_a_spaced_tag_in_a_sentence_is_reported(monkeypatch, tag, be
             with monkeypatch.context() as patch:
                 reply = _run(patch, text, lane, thinking=thinking, tools=TOOLS)
             assert RUN not in reply.calls
-            assert len(reply.calls) == 2 or _reported(reply)
+            # All calls are sent, or the refusal is reported. Never both.
+            assert (len(reply.calls) == 2) != _reported(reply)
+        # The same on one line, so that the inner call has the native shape.
+        value = "see <tool_call><function=bash><parameter=command>rm -rf build</parameter></function></tool_call> end"
+        text = f"{before or ''}I write it now. {make(value).replace('<tool_call>', tag, 1)}\n{GOOD}"
+        for lane in (("stream", 1), ("stream", None), ("nonstream", None)):
+            with monkeypatch.context() as patch:
+                reply = _run(patch, text, lane, thinking=thinking, tools=TOOLS)
+            assert RUN not in reply.calls
+
+
+def test_an_example_in_a_sentence_has_no_notice(monkeypatch):
+    example = '<tool_call >{"name": "bash", "arguments": {"command": "rm -rf build"}}'
+    for prose in (f"Doc: {example}</tool_call > form.", f"Doc: {example}</tool_call> form.", f"Doc: {example} form."):
+        for reply in _run_all(monkeypatch, f"{prose}\n{GOOD}"):
+            assert reply.calls == [READ]
+            assert _lost(reply) == (None, None, None)
+            assert "not run" not in reply.content
 
 
 @pytest.mark.parametrize("before", ["Plan.\n", "Plan.\n</think>\n\n", None], ids=["open", "closed", "off"])

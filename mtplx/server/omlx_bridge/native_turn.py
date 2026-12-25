@@ -755,14 +755,18 @@ def _find_first_call(
 
 def _spaced_calls(prose: str, text: str, end: int) -> list[tuple[int, int]]:
     """Where the complete calls behind a ``<tool_call >`` in a sentence stand,
-    from the begin of the text to ``end``. Such a call is not sent."""
+    from the begin of the text to ``end``. Such a call is not sent.
+
+    A JSON object there is an example in prose. It counts only when it goes on
+    behind ``end``: the first opener is then a part of it."""
     found: list[tuple[int, int]] = []
     position = 0
     while (tag := _SPACED_OPEN_RE.search(prose, position, end)) is not None:
         block = read_block(text, tag.start(), tag.end())
         position = tag.end()
         if isinstance(block, _Block) and not block.repaired:
-            found.append((tag.start(), block.end))
+            if not text.startswith("{", tag.end()) or block.end > end:
+                found.append((tag.start(), block.end))
             position = block.end
     return found
 

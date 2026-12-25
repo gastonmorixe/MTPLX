@@ -8679,6 +8679,15 @@ _CHAT_MARKERS_REMOVED_NOTICE = (
 )
 
 
+def _tool_call_payloads(calls: list[dict[str, Any]] | None) -> list[tuple[Any, Any]]:
+    """The name and the arguments of each call, without its random id."""
+    return [
+        (function.get("name"), function.get("arguments"))
+        for call in calls or []
+        for function in (call.get("function") or {},)
+    ]
+
+
 def _append_unexecuted_tool_notice(text: str, notice: str) -> str:
     """Append the notice as a trailing paragraph; idempotent per turn."""
     base = (text or "").rstrip()
@@ -45964,6 +45973,13 @@ def create_app(state: ServerState) -> FastAPI:
                 ) -> None:
                     """Stats and log line for lost tool calls."""
                     source = extraction or content_tool_translator
+                    sent = _tool_call_payloads(streamed_assistant_tool_calls)
+                    if sent and sent != _tool_call_payloads(
+                        getattr(extraction, "tool_calls", None)
+                    )[: len(sent)]:
+                        # The final parser read an other turn than the stream:
+                        # only the stream knows which calls went out.
+                        source = content_tool_translator or source
                     dropped = int(getattr(source, "dropped_calls", 0) or 0)
                     reason = getattr(source, "dropped_reason", None)
                     at_least = bool(getattr(source, "dropped_at_least", False))
