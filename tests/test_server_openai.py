@@ -15078,6 +15078,8 @@ def _two_call_extraction(*_args, **_kwargs):
         }
 
     return SimpleNamespace(
+        dropped_first=0,
+        dropped_first_reason=None,
         cleaned_text="",
         cleaned_thinking="",
         tool_calls=[_call("session_status"), _call("session_status")],
