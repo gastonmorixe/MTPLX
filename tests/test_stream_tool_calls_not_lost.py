@@ -216,6 +216,18 @@ def test_call_opened_after_text_on_the_same_line(monkeypatch, lane, body_newline
     _assert_nothing_dropped(reply)
 
 
+# ---------- the accepted cost of a and b
+
+
+def test_an_unquoted_native_call_of_a_declared_tool_is_a_call(monkeypatch, lane):
+    """A decision, not an accident: thinking that shows the exact native shape
+    with a declared name, outside backticks and fences, cannot be told from a
+    call the model opened after its sentence. It is sent as a call."""
+    reply = _run(monkeypatch, f"The log shows {READ_A}", lane, thinking=True)
+    assert reply.calls == [A]
+    _assert_no_markup(reply.content)
+
+
 # ---------- c: text about the markup stays text
 
 

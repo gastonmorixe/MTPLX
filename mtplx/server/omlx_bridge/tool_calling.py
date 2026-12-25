@@ -247,6 +247,33 @@ def _decode_xml_parameter_value(value: str, schema: dict[str, Any] | None) -> An
         return decode_escaped_tool_text(value)
 
 
+_PARAMETER_ELEMENT_RE = re.compile(
+    r"<parameter[^>]*>.*?</parameter>", re.DOTALL | re.IGNORECASE
+)
+
+
+def block_ends_inside_a_value(block: str) -> bool:
+    """True when a ``<tool_call>`` block was closed by markup in its own value.
+
+    A file about this format can hold a whole example call. The example's
+    ``</tool_call>`` then ends the outer block, which looks complete but is
+    cut, and the text behind it is the rest of the value, not the next call.
+    An opener that is only mentioned leaves the tags in balance.
+
+    Also True for an opener outside every value: a call without its closing
+    tag took the next call into its block, and one reading of both would mix
+    their arguments.
+    """
+    lower = block.lower()
+    if "<tool_call" not in lower:
+        return False
+    return (
+        lower.count("<function") != lower.count("</function>")
+        or lower.count("<parameter") != lower.count("</parameter>")
+        or "<tool_call" in _PARAMETER_ELEMENT_RE.sub("", lower)
+    )
+
+
 def _parse_xml_tool_calls(
     text: str,
     tools: list[dict[str, Any]] | None = None,
@@ -255,13 +282,18 @@ def _parse_xml_tool_calls(
     """Our own ``<tool_call>`` envelope parser.
 
     A block it cannot read adds one reason code to ``dropped`` and does not
-    take the readable calls of the same reply with it.
+    take the readable calls of the same reply with it. The exception
+    is a block with another ``<tool_call`` in it: the parse stops there.
     """
     calls: list[dict[str, Any]] = []
     malformed_reason: str | None = None
     dropped = [] if dropped is None else dropped
     for match in re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", text, re.DOTALL):
         content = match.strip()
+        if block_ends_inside_a_value(content):
+            malformed_reason = "tool call markup inside a parameter value"
+            dropped.append("markup_in_value")
+            break
         if parsed := _parse_json_tool_payload(content):
             calls.append(parsed)
             continue
@@ -319,6 +351,10 @@ def _parse_xml_tool_calls(
                             f"tool '{name}' contains unwrapped parameter text"
                         )
                         dropped.append("unreadable_arguments")
+                        if "<tool_call" in content:
+                            # The block ended inside a value: what follows is the
+                            # value's text, not the next call.
+                            break
                         continue
             calls.append(_tool_call(name, params))
             continue
@@ -346,6 +382,10 @@ def _parse_xml_tool_calls(
                     f"tool '{name}' contains unwrapped parameter text"
                 )
                 dropped.append("unreadable_arguments")
+                if "<tool_call" in content:
+                    # The block ended inside a value: what follows is the
+                    # value's text, not the next call.
+                    break
                 continue
             calls.append(_tool_call(name, params))
             continue
@@ -389,9 +429,15 @@ def _parse_xml_tool_calls(
                     f"tool '{poolside_name}' contains malformed Poolside arguments"
                 )
                 dropped.append("unreadable_arguments")
+                if "<tool_call" in content:
+                    # The block ended inside a value: what follows is the
+                    # value's text, not the next call.
+                    break
                 continue
         malformed_reason = "unrecognized <tool_call> payload"
         dropped.append("unrecognized_payload")
+        if "<tool_call" in content:
+            break
     if not calls:
         return text, None, malformed_reason
     cleaned = re.sub(r"<tool_call>.*?</tool_call>", "", text, flags=re.DOTALL).strip()
@@ -808,7 +854,20 @@ def _recover_native_block(
     ``["string", "integer"]`` as a Python literal, so ``1d`` raises and the
     whole call was lost beside its parsed siblings. Our parser keeps such a
     value as the string the model wrote.
+
+    Only for a block that holds exactly one whole function. A value with
+    tool-call markup in it (a file about this format) ends the block early,
+    and reading what is left would send a cut call.
     """
+    if not (
+        block.startswith("<function=")
+        and block.endswith("</function>")
+        and block.count("<function") == 1
+        and block.count("</function>") == 1
+        and block.count("<parameter") == block.count("</parameter>")
+        and "<tool_call" not in block
+    ):
+        return []
     _cleaned, calls, _reason = _parse_xml_tool_calls(
         "<tool_call>" + block + "</tool_call>", tools
     )
@@ -900,6 +959,9 @@ def parse_tool_calls(
             calls: list[dict[str, Any]] = []
             dropped: list[str] = []
             for match in matches:
+                if start == "<tool_call>" and block_ends_inside_a_value(match):
+                    dropped.append("markup_in_value")
+                    break
                 calls_before = len(calls)
                 try:
                     parsed = parser(match.strip(), tools)
@@ -948,6 +1010,8 @@ def parse_tool_calls(
                     calls.extend(recovered)
                     if not recovered:
                         dropped.append("unreadable_arguments")
+                        if "<tool_call" in match:
+                            break
             # Undeclared names beside a declared one pass through: the client
             # owns the rejection, as in the envelope parser below.
             if _filter_known_tools(calls, tools):
@@ -1078,14 +1142,14 @@ def extract_tool_calls_with_thinking(
     status = result.status
     source = result.parser_source
     malformed = result.malformed_reason
-    dropped = result
+    dropped_source = result
     if not calls and thinking_content:
         thinking_result = parse_tool_calls(thinking_content, tokenizer, tools)
         if thinking_result.tool_calls and not regular_content.strip():
             calls = thinking_result.tool_calls
             source = thinking_result.parser_source
             status = thinking_result.status
-            dropped = thinking_result
+            dropped_source = thinking_result
         elif thinking_result.status == "malformed_as_content" and status == "no_tool":
             status = thinking_result.status
             malformed = thinking_result.malformed_reason
@@ -1100,8 +1164,8 @@ def extract_tool_calls_with_thinking(
         raw_tool_markup_suppressed=(
             result.raw_tool_markup_suppressed or cleaned_thinking != thinking_content
         ),
-        dropped_calls=dropped.dropped_calls,
-        dropped_reason=dropped.dropped_reason,
+        dropped_calls=dropped_source.dropped_calls,
+        dropped_reason=dropped_source.dropped_reason,
     )
 
 
