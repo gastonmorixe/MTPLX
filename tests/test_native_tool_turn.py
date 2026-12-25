@@ -29,6 +29,16 @@ BR = '[Calling tool: bash({"command": "rm -rf build"})]'
 JSON_CALL = '<tool_call>{"name": "bash", "arguments": {"command": "rm -rf build"}}</tool_call>'
 FN = BASH.replace("<tool_call>\n", "").replace("\n</tool_call>", "")
 UNREAD = "<tool_call>\n<function=read>\nthe file /s\n</function>\n</tool_call>"
+BEHIND_NOTICE = (
+    "[A tool call in this reply was not run, because text stands behind it. If it "
+    "was only an example, do nothing. If you want to run it, send it again as the "
+    "last thing in your reply.]"
+)
+BEHIND_NOTICE_2 = (
+    "[2 tool calls in this reply were not run, because text stands behind them. If "
+    "they were only examples, do nothing. If you want to run them, send them again "
+    "as the last thing in your reply.]"
+)
 READ = ("read", {"path": "/a"})
 RUN = ("bash", {"command": "rm -rf build"})
 
@@ -520,6 +530,12 @@ def test_prose_behind_a_call_in_a_turn_that_was_cut(monkeypatch, lane, end):
     for tail in ("", "\nand then"):
         reply = _run(monkeypatch, GOOD + BASH + tail, lane, tools=TOOLS)
         assert reply.calls == []
+        if tail:
+            # Prose shows that the calls can be examples, also in a cut reply:
+            # "Send them again" would then make the model run an example.
+            assert _lost(reply) == (2, None, "text_behind_call")
+            assert reply.content == f"and then\n\n{BEHIND_NOTICE_2}"
+            continue
         assert _lost(reply) == (2, None, "reply_cut_off")
         assert reply.content == (
             "[2 tool calls in this reply were not run: the reply was cut before it "
@@ -528,14 +544,21 @@ def test_prose_behind_a_call_in_a_turn_that_was_cut(monkeypatch, lane, end):
 
 
 def test_prose_behind_a_call_in_a_turn_that_the_model_ended(monkeypatch):
+    # The real model wrote an example call and then prose about it: seeds 102 and
+    # 104 of shape 5. No such call is sent, and the prose stays.
     for reply in _run_all(monkeypatch, f"{GOOD}{BASH}\nI run both now."):
-        assert reply.calls == [READ, RUN]
-        assert _lost(reply) == (None, None, None)
+        assert reply.calls == []
+        assert _lost(reply) == (2, None, "text_behind_call")
+        assert reply.content == f"I run both now.\n\n{BEHIND_NOTICE_2}"
 
 
 def test_a_stop_string_of_the_client_is_not_the_end_of_the_model(monkeypatch):
     text = f"{GOOD}{BASH}\nand then STOP more"
     for reply in _run_all(monkeypatch, text, stop=["STOP"]):
+        assert reply.calls == []
+        # Prose behind the calls gives the neutral notice, also in a cut reply.
+        assert _lost(reply) == (2, None, "text_behind_call")
+    for reply in _run_all(monkeypatch, f"{GOOD}{BASH}\nSTOP more", stop=["STOP"]):
         assert reply.calls == []
         assert _lost(reply) == (2, None, "reply_cut_off")
 
@@ -604,7 +627,9 @@ def test_no_call_with_a_value_from_a_reply_that_was_cut(text, calls, lost):
     )
     assert _plain(result.tool_calls) == calls
     assert (result.dropped_calls, result.dropped_at_least) == (lost, False)
-    assert result.dropped_reason == ("reply_cut_off" if lost else None)
+    # With prose behind the calls they can be examples: the neutral reason.
+    reason = "text_behind_call" if text.endswith("more") else "reply_cut_off"
+    assert result.dropped_reason == (reason if lost else None)
 
 
 def test_known_limit_closing_tags_then_an_example_at_the_end(monkeypatch):
@@ -613,16 +638,18 @@ def test_known_limit_closing_tags_then_an_example_at_the_end(monkeypatch):
         assert reply.calls == [("write", {"path": "/d.md", "content": "Ex:"}), RUN]
 
 
-def test_known_limit_closing_tags_then_prose_and_no_real_end(monkeypatch):
-    """KNOWN LIMIT. The model writes the three closing tags inside a value,
-    then prose, and never closes the real call. This text is equal to a clean
-    call with prose behind it, so the cut call is sent."""
+def test_closing_tags_then_prose_and_no_real_end(monkeypatch):
+    """The model writes the three closing tags inside a value, then prose, and
+    never closes the real call. This text is equal to a clean call with prose
+    behind it. It was a known limit that sent the cut write: now no call with
+    prose behind it is sent."""
     text = (
         "<tool_call>\n<function=write>\n<parameter=path>\n/d.md\n</parameter>\n"
         f"<parameter=content>\nA call ends with\n{CLOSE}\nand that is all."
     )
     for reply in _run_all(monkeypatch, text):
-        assert reply.calls == [("write", {"path": "/d.md", "content": "A call ends with"})]
+        assert reply.calls == []
+        assert _lost(reply) == (1, None, "text_behind_call")
 
 
 # ---------- nothing stops the model at an inner closing tag
@@ -1242,9 +1269,13 @@ def test_the_runaway_guard_does_not_count_text_behind_a_call(monkeypatch):
     monkeypatch.setenv("MTPLX_STREAM_HIDDEN_TOOL_GUARD", "on")
     monkeypatch.setattr(oa, "STREAM_HIDDEN_TOOL_GUARD_TOKENS", 60)
     monkeypatch.setattr(oa, "STREAM_HIDDEN_TOOL_GUARD_S", 0.0)
-    text = f"{GOOD}{BASH}\n" + "I wait for it. " * 90
-    for reply in _run_all(monkeypatch, text):
-        assert reply.calls == [READ, RUN]
+    prose = "I wait for it. " * 90
+    for reply in _run_all(monkeypatch, f"{GOOD}{BASH}\n{prose}"):
+        # The guard does not stop the reply: all the prose is there. The calls
+        # are refused because of that prose.
+        assert reply.calls == []
+        assert _lost(reply) == (2, None, "text_behind_call")
+        assert reply.content == f"{prose.strip()}\n\n{BEHIND_NOTICE_2}"
 
 
 def test_a_lone_think_closer_between_two_calls_is_skipped(monkeypatch):
@@ -1270,9 +1301,13 @@ def test_a_good_call_before_a_refused_one_still_goes_out(monkeypatch):
 
 
 def test_a_fence_in_the_answer_does_not_hide_a_call(monkeypatch):
-    """KNOWN LIMIT. A complete native call in a code fence is sent."""
-    for reply in _run_all(monkeypatch, f"The form:\n```xml\n{BASH}\n```\nThat is all."):
+    """KNOWN LIMIT. A complete native call in a code fence is sent, if only the
+    end of the fence stands behind it. With prose there it is an example."""
+    for reply in _run_all(monkeypatch, f"The form:\n```xml\n{BASH}\n```"):
         assert reply.calls == [RUN]
+    for reply in _run_all(monkeypatch, f"The form:\n```xml\n{BASH}\n```\nThat is all."):
+        assert reply.calls == []
+        assert _lost(reply) == (1, None, "text_behind_call")
 
 
 def test_many_tags_and_ticks_are_read_in_linear_time():
@@ -1399,11 +1434,14 @@ def test_a_call_behind_an_example_with_a_value_in_the_thinking(monkeypatch):
         assert reply.calls == [RUN]
 
 
-def test_a_one_line_call_in_a_sentence_keeps_the_good_call(monkeypatch):
+def test_a_call_a_sentence_and_a_call(monkeypatch):
+    """Which of the two is the example is not known, and a cut value can look the
+    same: no call is sent. Before, the first one was sent."""
     line = "<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>"
     for reply in _run_all(monkeypatch, f"{GOOD}\nThen {line}"):
-        assert reply.calls == [READ]
-        assert _lost(reply) == (1, None, "text_between_calls")
+        assert reply.calls == []
+        assert _lost(reply) == (2, None, "text_behind_call")
+        assert reply.content == f"Then\n\n{BEHIND_NOTICE_2}"
 
 
 @pytest.mark.parametrize(
@@ -1653,7 +1691,8 @@ def test_calls_that_differ_only_in_their_markers_keep_their_own(monkeypatch, mak
         ["a b", f"a {NESTED[1]}b"],
     ):
         text = before + "\n".join(make(value) for value in values)
-        for tail in ("", "<|im_end|>", "\nDone.<|im_end|>"):
+        # Marks without a letter or a digit are no prose: the calls are sent.
+        for tail in ("", "<|im_end|>", "\n...<|im_end|>"):
             if tail.startswith("\n") and before.startswith("Plan.\n") and "</think>" not in before:
                 continue
             for reply in _run_all(monkeypatch, text + tail, thinking=bool(before)):
@@ -1842,9 +1881,12 @@ def test_the_markers_are_removed_until_none_is_left_in_linear_time():
 def test_a_tag_in_a_closed_fence_behind_a_call_is_no_sign_of_a_cut(monkeypatch):
     call = w("use <tool_call> here")
     want = [("write", {"path": "/d.md", "content": "use <tool_call> here"})]
-    for tail in ("\n```\n<tool_call>\n```", "\nForm:\n```xml\n<tool_call>\n<parameter=KEY>\n```\nDone."):
-        for reply in _run_all(monkeypatch, call + tail):
-            assert reply.calls == want
+    for reply in _run_all(monkeypatch, call + "\n```\n<tool_call>\n```"):
+        assert reply.calls == want
+    # Also no sign of a cut, but prose stands behind the call.
+    for reply in _run_all(monkeypatch, call + "\nForm:\n```xml\n<tool_call>\n<parameter=KEY>\n```\nDone."):
+        assert reply.calls == []
+        assert _lost(reply) == (1, None, "text_behind_call")
     for tail in ("\n```\n<tool_call>", "\n```\ncode\n```\n<tool_call> is a tag"):
         for reply in _run_all(monkeypatch, call + tail):
             assert reply.calls == []
@@ -1858,10 +1900,15 @@ def test_a_lone_tag_behind_a_value_that_names_a_tag_shows_a_cut(monkeypatch):
         assert _reported(reply)
     for tail in ("\n<parameter=KEY>\nI run it now.", "\nI run it now."):
         for reply in _run_all(monkeypatch, w("x") + tail):
-            assert reply.calls == [("write", {"path": "/d.md", "content": "x"})]
-    # Known limit: equal to a whole write with prose behind it.
+            assert reply.calls == []
+            assert _lost(reply) == (1, None, "text_behind_call")
+    for reply in _run_all(monkeypatch, w("x") + "\n<parameter=KEY>"):
+        assert reply.calls == [("write", {"path": "/d.md", "content": "x"})]
+    # Equal to a whole write with prose behind it: refused, it was a known limit.
     for reply in _run_all(monkeypatch, w(value) + "\nI run it now."):
-        assert reply.calls == [("write", {"path": "/d.md", "content": value})]
+        assert reply.calls == []
+        assert _lost(reply) == (1, None, "text_behind_call")
+        assert reply.content == f"I run it now.\n\n{BEHIND_NOTICE}"
 
 
 def test_a_value_keeps_the_lines_of_an_internal_note(monkeypatch):
@@ -2036,3 +2083,73 @@ def test_a_cut_write_in_front_of_a_value_that_names_a_tag_is_refused(monkeypatch
             for reply in _run_all(monkeypatch, start + text, thinking=bool(start)):
                 assert reply.calls == []
                 assert _reported(reply)
+
+
+@pytest.mark.parametrize("parallel", [None, False])
+@pytest.mark.parametrize("start", ["", "I think.</think>"], ids=["off", "closed"])
+def test_prose_behind_the_last_call(monkeypatch, start, parallel):
+    request = {} if parallel is None else {"parallel_tool_calls": parallel}
+    cases = [
+        (BASH, "I wait.", 1),
+        (f"Look:\n{BASH}", "I wait.", 1),
+        (GOOD + BASH, "It prints <parameter=x> and `ls`.", 2),
+        (BASH, "\u0416\u0434\u0443.", 1),
+        (BASH, "word " * 300, 1),
+        # An example in a fence, and other marks in front of the prose.
+        (f"```xml\n{BASH}", "```\n\nThat is all.", 1),
+        (BASH, ".\n.\nThat is all.", 1),
+        (BASH, "-\n" * 40 + "Done.", 1),
+    ]
+    for front, prose, lost in cases:
+        lead = front[: front.index("<tool_call>")].strip()
+        lead = f"{lead}\n\n" if lead else ""
+        for reply in _run_all(
+            monkeypatch, f"{start}{front}\n{prose}", thinking=bool(start), **request
+        ):
+            assert reply.calls == []
+            assert _lost(reply) == (lost, None, "text_behind_call")
+            notice = BEHIND_NOTICE if lost == 1 else BEHIND_NOTICE_2
+            assert reply.content == f"{lead}{prose.strip()}\n\n{notice}"
+    # Marks, the end of a fence and lone tags are no prose.
+    marks = ("\n```\n\n---\n", "\n" + "-" * 600)
+    for tail in (".", "\n```", "\n</think>", "\n<tool_call>", "\n<tool_ca", "<|im_end|>", *marks):
+        for reply in _run_all(
+            monkeypatch, f"{start}{BASH}{tail}", thinking=bool(start), **request
+        ):
+            assert reply.calls == [RUN]
+            assert _lost(reply) == (None, None, None)
+
+
+@pytest.mark.parametrize("start", ["", "I think.</think>"], ids=["off", "closed"])
+def test_an_example_with_more_than_prose_behind_it(monkeypatch, start):
+    nosuch = BASH.replace("=bash", "=nosuch")
+    cases = [
+        ("<tool_call> opens a call.", 1),
+        ("<tool_call>\nThis tag opens it.", 1),
+        ("<tool_call> opens a call and </tool_call> closes it.", 1),
+        ("<tool_call>...</tool_call>\nThat is the form.", 1),
+        (f"{UNREAD}\nThe second is wrong.", 2),
+        ("<tool_call>\n<function=bash>\nand so on.", 2),
+        ("<tool_response> is the tag of the result.", 1),
+        ("<tool_response>\nok\n</tool_response>\nThat is the form.", 1),
+        (f"```\n{GOOD}", 2),
+        (f"...\n{GOOD}", 2),
+        (f"{nosuch}\nBoth are examples.", None),
+    ]
+    for example in (BASH, JSON_CALL):
+        for behind, lost in cases:
+            for request in ({}, {"parallel_tool_calls": False}):
+                for reply in _run_all(
+                    monkeypatch, f"{start}Form:\n{example}\n{behind}", thinking=bool(start), **request
+                ):
+                    assert reply.calls == [], behind
+                    assert _reported(reply)
+                    if lost:
+                        assert reply.stats["tool_calls_dropped"] == lost, behind
+
+
+def test_the_text_around_removed_calls_makes_no_new_call(monkeypatch):
+    text = f"{BASH} p <tool_{BASH}call>\n<function=bash>\n{BASH} q"
+    for reply in _run_all(monkeypatch, text):
+        assert reply.calls == []
+        assert "<tool_call>" not in reply.content

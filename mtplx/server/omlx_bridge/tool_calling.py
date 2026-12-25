@@ -908,8 +908,13 @@ def parse_tool_calls(
             thinking=thinking,
             values=original_values(markers, text, native),
         )
+        between = "\n\n" if not turn.calls and turn.before.strip() else ""
         return ToolCallExtraction(
-            cleaned_text=(turn.before + turn.after).strip(),
+            cleaned_text=(
+                f"{turn.before.rstrip()}{between}{turn.after.lstrip()}"
+                if between and turn.after.strip()
+                else turn.before + turn.after
+            ).strip(),
             tool_calls=[_tool_call(*call) for call in turn.calls] or None,
             cleaned_thinking="",
             parser_source=(

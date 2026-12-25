@@ -17,6 +17,7 @@ import json
 import re
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from mtplx.server.omlx_bridge.chat_markers import (
@@ -30,6 +31,7 @@ UNCLOSED = "unclosed"
 UNREADABLE = "unreadable_arguments"
 UNRECOGNIZED = "unrecognized_payload"
 TEXT_BETWEEN = "text_between_calls"
+TEXT_BEHIND = "text_behind_call"
 CUT_REPLY = "reply_cut_off"
 UNDECLARED = "undeclared_parameter"
 OPEN_PARAMETER = "parameter_not_closed"
@@ -109,6 +111,14 @@ _SPACED_FIRST_RE = re.compile(
 # The tag with blanks in it, in front of a call.
 _SPACED_OPEN_RE = re.compile(r"<tool_call\s+>\s*(?=<function[=\s]|\{)", re.IGNORECASE)
 _NAMELESS_RE = re.compile(r"<tool_call>\s*<function>", re.IGNORECASE)
+# Protocol tags, also one that the end of the text cuts: they are no prose.
+# So is a tool result that the model made up behind its own call: its tag then
+# stands alone on a line. In a sentence, the tag hides nothing.
+_PROTOCOL_TAG_RE = re.compile(
+    r"^[ \t]*<tool_response>[ \t]*$(?:.*?</tool_response>|.*\Z)"
+    rf"|{_NATIVE_TAGS}|</?(?:think|tool_response)\s*>|</?[a-z_]+\Z",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
+)
 
 # The begin of a real call in an other format: a name and its first argument,
 # not only the marker. The strict reader never sends one, it only reports it.
@@ -771,6 +781,59 @@ def _spaced_calls(prose: str, text: str, end: int) -> list[tuple[int, int]]:
     return found
 
 
+def is_prose(text: str) -> bool:
+    """True when ``text`` has a letter or a digit outside the protocol tags.
+    A full stop or the end of a code fence behind a call is no prose."""
+    return any(char.isalnum() for char in _PROTOCOL_TAG_RE.sub(" ", text))
+
+
+@lru_cache(maxsize=1)
+def _last_call_end(text: str) -> int:
+    """The end of the last "</tool_call>", or -1. One reading asks this for each
+    refused block of the same text."""
+    ends = [end.end() for end in _CLOSE_TAG_RE.finditer(text)]
+    return ends[-1] if ends else -1
+
+
+def _behind_refused_block(text: str, start: int, code: str) -> int | None:
+    """Where the text behind the refused block at ``start`` begins, or None."""
+    opener = NATIVE_OPENER_RE.match(text, start)
+    if opener is None:
+        return start  # Only the tag, in prose: it began no call.
+    last = _last_call_end(text)
+    if last > opener.end():
+        # Markup in a value: the first end tags can stand in that value.
+        if code == MARKUP_IN_VALUE:
+            return last
+        return _CLOSE_TAG_RE.search(text, opener.end()).end()
+    function = _FUNCTION_RE.match(text, _OPEN_RE.match(text, start).end())
+    if function and text[function.end() : function.end() + 1] not in ("", "<", "{"):
+        return function.end()  # "<function=NAME> and so on" is a sentence.
+    return None
+
+
+def _prose_and_calls(text: str, position: int) -> tuple[str, int]:
+    """(the prose from ``position`` on, the calls that stand in it)."""
+    parts, count = [], 0
+    while (opener := NATIVE_OPENER_RE.search(text, position)) is not None:
+        parts.append(text[position : opener.start()])
+        count += 1
+        block = read_block(text, opener.start())
+        end = (
+            _behind_refused_block(text, opener.start(), block.code)
+            if isinstance(block, _Refusal)
+            else block.end
+        )
+        if end is None:
+            break  # The rest can be the inside of a value.
+        position = end
+    else:
+        parts.append(text[position:])
+    # Joined on one line, the parts could make a new call.
+    prose = "\n".join(part.strip() for part in parts if part.strip())
+    return _cut_out(prose, _other_calls(prose), len(prose)), count
+
+
 def _count_calls(text: str, position: int) -> tuple[int, bool]:
     """(calls begun from ``position`` on, whether that is only a minimum)."""
     count = 0
@@ -845,6 +908,9 @@ def read_native_turn(
         begin = broken.start()
         refusal = _Refusal(begin, UNRECOGNIZED, "unrecognized <tool_call> payload")
     turn = NativeTurn(before=_cut_out(text, others, begin))
+    # The chat template has prose only in front of the calls. With prose behind
+    # a call, that call can be an example: no call of the turn is then sent.
+    prose_behind = False
     position = begin
     while refusal is None:
         if (found := _TEXT_RE.search(text, position)) is None:
@@ -874,12 +940,20 @@ def read_native_turn(
         if _OPEN_RE.match(text, start) is None:
             following = NATIVE_OPENER_RE.search(text, start)
             gap = text[start : following.start() if following else len(text)]
+            spans = _other_calls(gap)
+            behind = _cut_out(gap, spans, len(gap))
+            # In front of a next call, marks such as the end of a fence count too.
+            prose_behind = bool(blocks) and (
+                is_prose(behind)
+                or following is not None
+                and bool(_PROTOCOL_TAG_RE.sub("", behind).strip())
+            )
             if _CLOSING_TAGS_RE.search(gap):
                 # A clean call has its own closing tags: a value was cut.
                 refusal = _Refusal(
                     start, MARKUP_IN_VALUE, "orphan closing tags", cut=True
                 )
-            elif following:
+            elif following and not prose_behind:
                 refusal = _Refusal(start, TEXT_BETWEEN, "text between tool calls")
             elif _has_orphan_closer(gap):
                 refusal = _Refusal(start, MARKUP_IN_VALUE, "orphan closing tags")
@@ -894,9 +968,10 @@ def read_native_turn(
                     start, MARKUP_IN_VALUE, "tool-call tag behind a call", cut=True
                 )
             else:
-                spans = _other_calls(gap)
                 others.extend((start + a, start + b) for a, b in spans)
-                turn.after = _cut_out(gap, spans, len(gap))
+                turn.after = behind
+                if prose_behind:
+                    refusal = _Refusal(start, TEXT_BEHIND, "text behind a tool call")
             break
         if _END_RE.match(text, start + len("<tool_call>")):
             break  # A lone opener at the end: no call was begun.
@@ -935,7 +1010,16 @@ def read_native_turn(
         block.call = (name, arguments)
         turn.mismatch = turn.mismatch or mismatch
 
-    if not model_ended:
+    if refusal is not None and blocks and not prose_behind and not refusal.cut:
+        # A refused block, and prose behind it: also the calls in front of it can
+        # be examples.
+        behind_at = _behind_refused_block(text, refusal.start, refusal.code)
+        prose_behind = behind_at is not None and is_prose(
+            _prose_and_calls(text, behind_at)[0]
+        )
+        if prose_behind:
+            refusal = _Refusal(behind_at, TEXT_BEHIND, refusal.detail)
+    if not model_ended and not prose_behind:
         # The closing tags that show a cut value can be missing, so no call
         # from the first one with a value on is safe.
         at = None if refusal is None else refusal.start
@@ -974,7 +1058,16 @@ def read_native_turn(
             and _PARAMETER_CLOSE_RE.search(text, refusal.start) is not None
         )
     )
-    if orphan and model_ended:
+    if prose_behind:
+        # Each call in front of the prose is refused, also a clean one. Only a
+        # loose closing tag behind the prose shows that it is text of a value.
+        orphan = _has_orphan_closer(text[refusal.start :])
+        start = blocks[0].start
+        blocks.clear()
+        turn.after, count = _prose_and_calls(text, start)
+        if orphan:
+            turn.reason, turn.declared, turn.after = MARKUP_IN_VALUE, (), ""
+    elif orphan and model_ended:
         # Some value before this point was cut. The first block with a value
         # can be that block, so no block from there on is safe.
         if turn.reason != UNDECLARED_TOOL:
@@ -990,6 +1083,8 @@ def read_native_turn(
     if turn.reason in (MARKUP_IN_VALUE, OTHER_FORMAT) or orphan:
         # All the text from there on can be one call.
         turn.lost, turn.at_least = 1, True
+    elif prose_behind:
+        turn.lost = count
     else:
         turn.lost, turn.at_least = _count_calls(text, start)
         turn.lost = max(1, turn.lost)
@@ -997,7 +1092,9 @@ def read_native_turn(
             UNDECLARED,
             OPEN_PARAMETER,
         )
-    turn.lost += sum(other < start for other, _ in others)
+    turn.lost += sum(
+        other < start or turn.reason == TEXT_BEHIND for other, _ in others
+    )
     turn.lost += len(blocks) - len(turn.calls)
     _count_lost_first(turn, blocks, others)
     return turn

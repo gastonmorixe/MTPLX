@@ -7275,7 +7275,7 @@ def test_streaming_tool_call_finishes_without_waiting_for_model_eos(monkeypatch)
             "<function=session_status>\n"
             "</function>\n"
             "</tool_call>"
-            " trailing text that should not stream"
+            "\n```\n---"
         ),
     )
 
@@ -7301,11 +7301,72 @@ def test_streaming_tool_call_finishes_without_waiting_for_model_eos(monkeypatch)
         for choice in payload.get("choices", [])
     ]
     assert any(delta.get("tool_calls") for delta in deltas)
-    assert "trailing text" not in body
+    # Marks are no prose: the call is sent and they do not stream.
+    assert not any("`" in (d.get("content") or "") for d in deltas)
+    assert not any("-" in (d.get("content") or "") for d in deltas)
     final = [payload for payload in payloads if payload["choices"][0]["finish_reason"]]
     assert final[-1]["choices"][0]["finish_reason"] == "tool_calls"
     assert final[-1]["mtplx_stats"]["early_tool_cancel_used"] is False
     assert final[-1]["mtplx_stats"]["tool_parser_source"] == "streaming_translator"
+
+
+def _assert_refused_because_of_prose(payloads, prose):
+    """No call is sent, the prose stays, and one neutral notice says why."""
+    deltas = [payload["choices"][0].get("delta") or {} for payload in payloads]
+    assert not any(delta.get("tool_calls") for delta in deltas)
+    content = "".join(delta.get("content") or "" for delta in deltas)
+    assert content == (
+        f"{prose}\n\n[A tool call in this reply was not run, because text stands "
+        "behind it. If it was only an example, do nothing. If you want to run it, "
+        "send it again as the last thing in your reply.]"
+    )
+    final = [payload for payload in payloads if payload["choices"][0]["finish_reason"]]
+    assert final[-1]["choices"][0]["finish_reason"] == "stop"
+    stats = final[-1]["mtplx_stats"]
+    assert stats["tool_calls_dropped"] == 1
+    assert stats["tool_calls_dropped_reason"] == "text_behind_call"
+    assert not stats.get("tool_calls_emitted")
+    assert stats["early_tool_cancel_used"] is False
+
+
+def test_streaming_tool_call_with_prose_behind_it_is_not_sent(monkeypatch):
+    # The call can be an example that the prose explains.
+    state = _fake_state()
+    state.runtime.tokenizer = CaptureTokenizer()
+    state.args.stats_footer = False
+    client = TestClient(create_app(state))
+    monkeypatch.setattr(
+        openai,
+        "_run_generation",
+        _fake_streaming_generation(
+            "<tool_call>\n"
+            "<function=session_status>\n"
+            "</function>\n"
+            "</tool_call>"
+            " trailing text of the answer"
+        ),
+    )
+
+    with client.stream(
+        "POST",
+        "/v1/chat/completions",
+        headers={"x-mtplx-cache-mode": "bypass"},
+        json={
+            "messages": [{"role": "user", "content": "Check status."}],
+            "tools": [_tool_schema()],
+            "tool_choice": "auto",
+            "stream": True,
+            # In the thinking, the call stays there with an other notice.
+            "enable_thinking": False,
+            "max_tokens": 256,
+        },
+    ) as response:
+        body = "".join(response.iter_text())
+
+    assert response.status_code == 200
+    _assert_refused_because_of_prose(
+        _stream_payloads(body), "trailing text of the answer"
+    )
 
 
 def test_early_tool_cancel_survives_a_producer_gap_longer_than_the_queue_poll(
@@ -7326,21 +7387,26 @@ def test_early_tool_cancel_survives_a_producer_gap_longer_than_the_queue_poll(
         "<function=session_status>\n"
         "</function>\n"
         "</tool_call>"
-        " trailing text that should not stream\n"
-        "a second line, so that the server can stop\n"
+        # The server stops the model only behind 512 characters of marks: a next
+        # call or prose there decides if the first call is sent.
+        "\n" + "-" * 600 + "\n"
     )
     tokens = [ord(char) for char in text]
+
+    cancel_seen = []
 
     def slow_ack_generation(_state, _prompt_ids, **kwargs):
         token_callback = kwargs.get("token_callback")
         if token_callback is not None:
-            for token in tokens:
-                token_callback([token])
-        # The reported failure shape (#343): after the complete tool call,
-        # the next committed batch is further away than the grace (0.05s)
-        # plus the stream loop's queue poll (0.25s), so the loop hits Empty
-        # with its own cancel_event already set.
-        time.sleep(1.2)
+            # One batch: token by token, the worker can see the cancel here and
+            # end the turn, and then the gap below never occurs.
+            token_callback(tokens)
+        # The reported failure shape (#343): the server cancels, and the next
+        # committed batch, where the worker sees that, is further away than the
+        # stream loop's queue poll (0.25s). The loop then hits Empty with its
+        # own cancel_event already set.
+        cancel_seen.append(kwargs["cancel_event"].wait(timeout=20))
+        time.sleep(1.0)
         return {
             "text": text,
             "tokens": tokens,
@@ -7367,12 +7433,15 @@ def test_early_tool_cancel_survives_a_producer_gap_longer_than_the_queue_poll(
             "stream": True,
             # Only this setting stops the model behind a native call.
             "parallel_tool_calls": False,
+            # In the thinking, marks behind a call make it an example.
+            "enable_thinking": False,
             "max_tokens": 256,
         },
     ) as response:
         body = "".join(response.iter_text())
 
     assert response.status_code == 200
+    assert cancel_seen == [True]
     assert "request cancelled via POST /v1/mtplx/cancel" not in body
     payloads = _stream_payloads(body)
     deltas = [
@@ -10717,7 +10786,9 @@ def test_opencode_explicit_single_tool_stream_emits_only_first_tool(legacy_rewri
     assert "pwd" not in arguments
     assert final[-1]["choices"][0]["finish_reason"] == "tool_calls"
     assert final[-1]["mtplx_stats"]["tool_calls_emitted"] == 1
-    assert final[-1]["mtplx_stats"]["early_tool_cancel_used"] is True
+    # The second call does not stop the model: prose behind it would show that
+    # both calls are examples.
+    assert final[-1]["mtplx_stats"]["early_tool_cancel_used"] is False
 
 
 def test_pi_tool_history_adds_convergence_contract_after_budget(monkeypatch):
@@ -13244,7 +13315,75 @@ def test_chat_stream_tool_call_arguments_are_incremental(monkeypatch):
     assert '{"a":25,"b":17}' not in argument_fragments
 
 
-def test_chat_stream_completed_tool_call_suppresses_trailing_text(monkeypatch):
+def test_chat_stream_completed_tool_call_suppresses_trailing_marks(monkeypatch):
+    state = _fake_state()
+    state.args.stream_interval = 1
+    state.args.stats_footer = False
+    client = TestClient(create_app(state))
+    monkeypatch.setattr(openai, "_encode_messages", lambda *_args, **_kwargs: [1, 2, 3])
+    tool_text = "<tool_call>\n<function=session_status>\n</function>\n</tool_call>"
+    extra_text = "\n```\n***"
+    cancel_seen = {"value": False}
+
+    def fake_run_generation(_state, _prompt_ids, **kwargs):
+        token_callback = kwargs["token_callback"]
+        token_callback([ord(char) for char in tool_text])
+        deadline = time.time() + 0.05
+        cancel_event = kwargs["cancel_event"]
+        while not cancel_event.is_set() and time.time() < deadline:
+            time.sleep(0.01)
+        cancel_seen["value"] = cancel_event.is_set()
+        if not cancel_event.is_set():
+            for token in [ord(char) for char in extra_text]:
+                token_callback([token])
+        text = tool_text + extra_text
+        return {
+            "text": text,
+            "tokens": [ord(char) for char in text],
+            "stats": {
+                "generation_mode": kwargs["generation_mode"],
+                "mtp_depth": kwargs["depth"],
+                "completion_tokens": len(text),
+            },
+            "prompt_tokens": 3,
+            "completion_tokens": len(text),
+            "finish_reason": "stop",
+        }
+
+    monkeypatch.setattr(openai, "_run_generation", fake_run_generation)
+
+    response = client.post(
+        "/v1/chat/completions",
+        headers={"x-mtplx-cache-mode": "bypass"},
+        json={
+            "messages": [{"role": "user", "content": "Status."}],
+            "tools": [_tool_schema()],
+            "tool_choice": "auto",
+            "stream": True,
+            # In the thinking, a call with prose behind it is an example.
+            "enable_thinking": False,
+            "max_tokens": 256,
+        },
+    )
+
+    assert response.status_code == 200
+    assert cancel_seen["value"] is False
+    payloads = _stream_payloads(response.text)
+    content = "".join(
+        payload["choices"][0]["delta"].get("content") or "" for payload in payloads
+    )
+    assert "`" not in content and "*" not in content
+    assert any(
+        payload["choices"][0].get("finish_reason") == "tool_calls"
+        for payload in payloads
+    )
+    final = [payload for payload in payloads if payload["choices"][0]["finish_reason"]]
+    assert final[-1]["mtplx_stats"]["early_tool_cancel_used"] is False
+    assert final[-1]["mtplx_stats"]["tool_parse_status"] == "success"
+    assert "data: [DONE]" in response.text
+
+
+def test_chat_stream_prose_behind_a_completed_tool_call_refuses_it(monkeypatch):
     state = _fake_state()
     state.args.stream_interval = 1
     state.args.stats_footer = False
@@ -13297,15 +13436,7 @@ def test_chat_stream_completed_tool_call_suppresses_trailing_text(monkeypatch):
 
     assert response.status_code == 200
     assert cancel_seen["value"] is False
-    assert "SHOULD_STREAM" not in response.text
-    payloads = _stream_payloads(response.text)
-    assert any(
-        payload["choices"][0].get("finish_reason") == "tool_calls"
-        for payload in payloads
-    )
-    final = [payload for payload in payloads if payload["choices"][0]["finish_reason"]]
-    assert final[-1]["mtplx_stats"]["early_tool_cancel_used"] is False
-    assert final[-1]["mtplx_stats"]["tool_parse_status"] == "success"
+    _assert_refused_because_of_prose(_stream_payloads(response.text), "SHOULD_STREAM")
     assert "data: [DONE]" in response.text
 
 

@@ -265,6 +265,7 @@ from mtplx.server.omlx_bridge.native_turn import (
     NATIVE_OPENER_RE,
     OTHER_FORMAT,
     TAG_RE as NATIVE_TOOL_TAG_RE,
+    TEXT_BEHIND,
     UNCLOSED,
     UNDECLARED_TOOL,
     UNREADABLE,
@@ -275,6 +276,7 @@ from mtplx.server.omlx_bridge.native_turn import (
     check_parameters,
     ends_a_call as native_ends_a_call,
     has_orphan_closer as native_has_orphan_closer,
+    is_prose,
     native_block_end,
     no_open_value as native_no_open_value,
     other_call_start as native_other_call_start,
@@ -8608,6 +8610,26 @@ _DROPPED_TOOL_CALL_ADVICE = {
 }
 
 
+def _possible_example_notice(
+    reason: str | None, count: int, *, at_least: bool
+) -> str | None:
+    """The calls were possibly only examples: the text must not tell the model
+    to send them again."""
+    many = count > 1
+    calls = f"{'at least ' if at_least else ''}{count} tool calls" if many else "a tool call"
+    was, it = ("were", "them") if many else ("was", "it")
+    advice = (
+        f"If {'they were only examples' if many else 'it was only an example'}, do "
+        f"nothing. If you want to run {it}, send {it} again"
+    )
+    if reason == TEXT_BEHIND:
+        return (
+            f"[{calls[0].upper()}{calls[1:]} in this reply {was} not run, because "
+            f"text stands behind {it}. {advice} as the last thing in your reply.]"
+        )
+    return None
+
+
 def _dropped_tool_calls_notice(
     count: int,
     reason: str | None = None,
@@ -8616,6 +8638,8 @@ def _dropped_tool_calls_notice(
     declared: Iterable[str] = (),
 ) -> str:
     """Visible truth for a turn that lost calls: how many, and why."""
+    if notice := _possible_example_notice(reason, count, at_least=at_least):
+        return notice
     why, how = _DROPPED_TOOL_CALL_REASONS.get(
         str(reason), ("a call could not be read", "")
     )
@@ -13107,8 +13131,10 @@ class _ToolAwareContentStreamTranslator:
             return []
         return [{"content": visible_text}] if visible_text else []
 
-    def _content_delta(self, text: str) -> list[dict[str, Any]]:
-        visible_text = _strip_orphan_tool_control_markup(text)
+    def _content_delta(
+        self, text: str, *, keep_tags: bool = False
+    ) -> list[dict[str, Any]]:
+        visible_text = text if keep_tags else _strip_orphan_tool_control_markup(text)
         if visible_text != text:
             self._suppressed_tool_markup = True
         self._sent_text = self._sent_text or bool(visible_text.strip())
@@ -13239,22 +13265,22 @@ class _ToolAwareContentStreamTranslator:
     def _first_call_if_complete(self) -> list[dict[str, Any]]:
         """parallel_tool_calls=false: stop after the first good call.
 
-        Two more lines, or 512 characters, are read. A tool tag in them shows
-        that the call was possibly cut, and then the turn runs to its end and
-        the strict reading decides. Known limit: a value that holds the three
-        closing tags, and then a new "<tool_call>" or longer prose, cannot be
-        told from a complete call here."""
+        A tool tag, a next call or prose behind it shows that the call was
+        possibly cut or an example: the turn then runs to its end and the strict
+        reading decides. With 512 characters and none of these, the model is
+        stopped. Known limit: what it would write after them is not read."""
         text = "".join(self._held)
         close = _find_casefold(text, self._CLOSE_MARKER) + len(self._CLOSE_MARKER)
         behind = text[close:].lstrip()
-        if not behind.lower().startswith("<tool_call>"):
-            lines = behind.split("\n", 2)
-            ahead = "\n".join(lines[:2])
-            if NATIVE_TOOL_TAG_RE.search(ahead) or self._TURN_TAG_RE.search(ahead):
-                self._single_call = False
-                return []
-            if len(lines) < 3 and len(behind) < 512:
-                return []
+        if (
+            NATIVE_TOOL_TAG_RE.search(behind)
+            or self._TURN_TAG_RE.search(behind)
+            or is_prose(behind)
+        ):
+            self._single_call = False
+            return []
+        if len(behind) < 512:
+            return []
         first = native_turn_text(text[:close])
         turn = first and read_native_turn(
             first,
@@ -13331,7 +13357,9 @@ class _ToolAwareContentStreamTranslator:
         if after:
             deltas.extend(
                 self._content_delta(
-                    f"\n\n{after}" if self._sent_text or deltas else after
+                    f"\n\n{after}" if self._sent_text or deltas else after,
+                    # Prose about the refused call can name its tags.
+                    keep_tags=turn.reason == TEXT_BEHIND,
                 )
             )
         if not turn.calls or (turn.mismatch and final_parse_follows):
