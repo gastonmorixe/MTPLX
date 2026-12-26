@@ -101,6 +101,13 @@ which Qwen4-35B-A3B has.
   `MTPLX_QSA_PREFILL_DIRECT_MIN_CONTEXT` and
   `MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT` change that.
 
+### Experiment: buffer size limit by phase
+
+Off by default. `MTPLX_DECODE_BUFFER_RULE=dynamic` keeps the command-buffer size
+limit of MLX during prefill and lifts it during decode, only for `qwen4_moe`
+models (`mtplx/engine/buffer_limits.py`). Numbers and limits:
+[docs/qwen4-35b-a3b-serving.md](docs/qwen4-35b-a3b-serving.md).
+
 ### Strict tool-call grammar
 
 Commits `e14197df`, `b73f4b8f`, `cc8b17b5`. `MTPLX_TOOL_CALL_STRICT=1` makes the
@@ -237,7 +244,8 @@ The test of 2026-12-25 used these settings:
   --no-stats-footer`. Each test request set temperature 0 and thinking off.
 
 The memory limit is for a Mac with 64 GB. The two MLX buffer settings use more
-memory: about 3.7 GiB more at the peak of a 135K-token prefill.
+memory: 4 to 7 GiB more at the peak of a 135K-token prefill. They are faster with
+thinking on and slower with thinking off, see the serving guide.
 
 ## Modified upstream files
 
@@ -263,10 +271,12 @@ docs/quickstart.md
 docs/server.md
 docs/troubleshooting.md
 mtplx/artifacts.py
+mtplx/attention_context.py
 mtplx/backends/descriptors.py
 mtplx/backends/family_settings.py
 mtplx/backends/registry.py
 mtplx/backends/signature.py
+mtplx/batched_decode.py
 mtplx/benchmarks/README.md
 mtplx/benchmarks/runners/mtp_depth_sweep.py
 mtplx/cache_bank/cold_tier.py
@@ -278,6 +288,8 @@ mtplx/commands/forge_qwen4_exp.py
 mtplx/commands/public.py
 mtplx/constrained.py
 mtplx/default_models.py
+mtplx/engine/buffer_limits.py
+mtplx/engine/switches.py
 mtplx/generation.py
 mtplx/graphbank.py
 mtplx/kernel_selfcheck.py
@@ -328,6 +340,7 @@ tests/test_qsa_prefill_direct.py
 tests/test_qsa_prefill_direct_greedy.py
 tests/test_qsa_prefill_direct_numeric.py
 tests/test_qsa_prefill_direct_static.py
+tests/test_retrieval.py
 tests/test_server_openai.py
 uv.lock
 ```

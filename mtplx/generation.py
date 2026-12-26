@@ -35,6 +35,7 @@ from .a3b_whole_moe import validate_a3b_whole_moe_request
 from .adaptive import AdaptiveDepthPolicy, ExpectedValueDepthPolicy
 from .adaptive_dtemp import build_adaptive_dtemp_controller
 from .attention_context import attention_phase, exact_verify, model_forward_kind
+from .engine.buffer_limits import restores_mlx_limit
 from .checkpoint_anchors import (
     AnchorPlan,
     CheckpointSink,
@@ -9948,6 +9949,7 @@ def _commit_ar_prompt_state(
         }
 
 
+@restores_mlx_limit
 @_with_inkling_attention_receipt
 @_with_inkling_convolution_receipt
 def generate_ar(
@@ -10544,6 +10546,7 @@ def generate_ar(
     )
 
 
+@restores_mlx_limit
 def generate_mtp1(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -11231,6 +11234,7 @@ def generate_mtp1(
     )
 
 
+@restores_mlx_limit
 @_with_dense_mrope_request
 @_with_inkling_attention_receipt
 @_with_inkling_convolution_receipt
@@ -17716,6 +17720,7 @@ def generate_mtpk(
     )
 
 
+@restores_mlx_limit
 def generate_mtpa(
     rt: MTPLXRuntime,
     prompt_ids: list[int],

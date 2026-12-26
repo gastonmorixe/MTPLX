@@ -132,7 +132,7 @@ Start the server from a normal terminal. macOS can give a background process a l
 
 | Setting | Default | Effect |
 |---|---|---|
-| `MLX_MAX_OPS_PER_BUFFER=400`, `MLX_MAX_MB_PER_BUFFER=400` | 50 and 50, set by MLX | 6.5% faster decode on 24 short prompts (one server start for each setting). Peak memory during prefill of a 135K prompt was about 3.7 GiB higher |
+| `MLX_MAX_OPS_PER_BUFFER=400`, `MLX_MAX_MB_PER_BUFFER=400` | 50 and 50, set by MLX | With thinking on: about 7% faster decode on short prompts. With thinking off: about 2% slower. More peak memory on long prompts. See [MLX buffer limits](#mlx-buffer-limits-2026-12-25) |
 | `MTPLX_QSA_PREFILL_DIRECT_MIN_CONTEXT=16384`, `MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT=16384` | 32768, and off | The fast prefill starts at 16K tokens, not at 32K. One prompt of 28K tokens was read 5.7% faster. At 20K the difference was too small for a claim. Set both. They need the QSA kernel |
 | `MTPLX_FIXED_M4_COPY_WINDOWS=1` | off | Compiles the rounds that copy text from the prompt. For file edits, decode was about 13% faster at 32K and 10% at 128K, with no gain at 8K (2 runs on, 2 runs off, 2026-12-24) |
 | `MTPLX_SSD_SESSION_CACHE_MAX_AGE_S=172800` | off | Removes saved sessions that were not used for 48 hours |
@@ -215,6 +215,36 @@ Measured on 2026-12-25 with the fast setup: 12 coding prompts, 256 tokens each, 
 Decode in tok/s, mean of the 12 prompts. The text was equal on 12 of 12 prompts in all starts. The differences are inside the normal change between server starts, so they do not show that one commit or the rebuild is faster. After `6e05597d`, the default branch adds only the screen log (`--log-io`) and documentation.
 
 Speed changes from one server start to the next, with a standard deviation of about 8% with MTP. A small difference between two single runs is not proof of a gain.
+
+### MLX buffer limits (2026-12-25)
+
+The two variables `MLX_MAX_OPS_PER_BUFFER` and `MLX_MAX_MB_PER_BUFFER`, default of MLX (50 and 50) against 400 and 400. The code was `f17b723e` plus a test switch that was off in these runs. With thinking off, the text was equal with both settings. With thinking on, the answers that could be compared were equal, but 14 of 36 replies for each setting reached the limit of 256 tokens before the answer started.
+
+| Test | MLX default | 400 and 400 |
+|---|---:|---:|
+| Thinking on (`low`), temperature 1.0, 12 short prompts, 3 server starts each | 82.1 tok/s | **88.2 tok/s** |
+| Thinking off, temperature 0, the same 12 prompts, 2 server starts each | **92.4 tok/s** | 90.7 tok/s |
+| Decode after a 135K-token prompt, thinking off, 2 requests each | **75.1 tok/s** | 70.7 tok/s |
+| Prefill of 135K tokens, 2 requests each | 1,034 tok/s | **1,054 tok/s** |
+| Peak memory at 135K tokens | **30.5 GiB** | 37.3 GiB |
+
+- Use 400 and 400 for an agent that works with thinking on. An older test (24 prompts, thinking on, one start each) gave 6.5%.
+- Leave the two variables out if you use thinking off, or if memory is short.
+- Decode after a long prompt with thinking on was not measured.
+
+**Experiment: a size limit that changes with the phase.** `MTPLX_DECODE_BUFFER_RULE=dynamic` keeps the size limit of MLX during prefill and lifts it during decode. It is off by default. The same tests, on the same day:
+
+| Test | MLX default | 400 and 400 | `dynamic` |
+|---|---:|---:|---:|
+| Thinking on, 12 short prompts, 3 server starts each | 82.1 tok/s | **88.2 tok/s** | 86.4 tok/s |
+| Thinking off, the same 12 prompts, 2 server starts each | 92.4 tok/s | 90.7 tok/s | 93.1 tok/s |
+| Decode after a 135K-token prompt, thinking off, 2 requests each | **75.1 tok/s** | 70.7 tok/s | 73.3 tok/s |
+| Peak memory at 135K tokens | 30.5 GiB | 37.3 GiB | 30.5 GiB |
+
+- With thinking on, `dynamic` was 2.0% slower than 400 and 400. Its peak memory at 135K tokens was the same as with the default of MLX.
+- With thinking off, the difference between `dynamic` and the default is too small for a claim.
+- Not measured: long answers, images, other Macs. The numbers are from the first version of this change. The limit of MLX now also comes back at the end of each generation, and images, embeddings and rerank always run with it. That was not measured again.
+- To try it, remove `MLX_MAX_MB_PER_BUFFER` and `MLX_MAX_OPS_PER_BUFFER` from the start command and set `MTPLX_DECODE_BUFFER_RULE=dynamic`. It needs the compiled module `mtplx/_engine`. Look at `buffer_rule` in `/health`: `lifted_outside_prefill` must be `true`. If it is not, `reason` says why.
 
 ### Depth 2 against depth 3 (2026-12-08)
 

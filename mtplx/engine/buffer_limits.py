@@ -1,4 +1,4 @@
-"""MLX's command-buffer size rule, kept for prefill and lifted for everything else.
+"""MLX's command-buffer size rule, kept for prefill and lifted for decode (opt-in).
 
 MLX closes its open command buffer whenever the arrays the buffer has bound
 add up to more than a fixed size (``mtplx/mlx_process_env.py`` has the rule
@@ -22,27 +22,40 @@ writes).  With that, a runtime that asks for it gets:
   reached those launches and a command buffer pinned gigabytes of a
   4,096-row forward's arrays instead of 50 MB (11 Nov 2026: MLX's peak 92.3
   against 87.1 GB on a 16K prompt, 96.7 against 92.0 on a 64K one);
-* inside decode blocks (``decode_verify``, ``ar_decode``) and after them: the
-  size limit lifted.  The count limit (operations a buffer) is never touched:
+* from the start of a decode block (``decode_verify``, ``ar_decode``) until the
+  next prefill or the end of the generation: the size limit lifted.  The count limit (operations a buffer) is never touched:
   it is what lets the GPU start on the first part of a step while the host
   encodes the rest.
 
-Nothing changes when the native module is missing, when the place could not be
-proven, when the operator set MLX's limit himself (``MLX_MAX_MB_PER_BUFFER`` or
-``MTPLX_MLX_COMMAND_BUFFER_MB``), or when ``MTPLX_DECODE_BUFFER_RULE=mlx`` asks
-for MLX's rule everywhere (the rollback).  Class A: which command buffer a
-launch travels in changes no value.
+When a generation ends, MLX's own limit comes back (``restores_mlx_limit``), so
+work with no phase never inherits the lifted one.  Work on another thread that
+needs MLX's limit (the vision tower, embeddings, rerank) holds it with
+``with_mlx_limit``.
+
+It is an experiment and off by default.  ``MTPLX_DECODE_BUFFER_RULE=dynamic``
+turns it on.  Nothing changes when the variable has another value, when the
+native module is missing or switched off (``MTPLX_NATIVE_ENGINE=0``), when the
+place could not be proven, or when the operator set MLX's size limit himself
+(``MLX_MAX_MB_PER_BUFFER`` or ``MTPLX_MLX_COMMAND_BUFFER_MB``, also with a value
+that is not a number).  Class A: which command buffer a launch travels in
+changes no value.
 """
 
 from __future__ import annotations
 
+import functools
 import os
+import threading
 from typing import Any
 
 #: The size limit outside prefill, in MLX's unit (2^20 elements): no array set
 #: a decode step binds reaches it.
 LIFTED_MB = 1 << 20
-ROLLBACK_ENV = "MTPLX_DECODE_BUFFER_RULE"
+RULE_ENV = "MTPLX_DECODE_BUFFER_RULE"
+DYNAMIC = "dynamic"
+
+#: A generation and the vision tower can run on two threads.
+_LOCK = threading.RLock()
 
 _STATE: dict[str, Any] = {
     "on": False,
@@ -60,7 +73,8 @@ def _native() -> Any | None:
     try:
         from . import runtime as _runtime
 
-        if not _runtime.available():
+        # MTPLX_NATIVE_ENGINE=0 promises that the module is never loaded.
+        if _runtime.mode() == "0" or not _runtime.available():
             return None
         return getattr(_runtime.native_module(), "command_buffer_limits", None)
     except Exception:  # noqa: BLE001 - a missing module leaves MLX's rule alone
@@ -81,12 +95,12 @@ def _set(mb: int) -> bool:
 
 
 def enable(reason: str = "runtime") -> dict[str, Any]:
-    """Lift the size limit outside prefill for this process (idempotent)."""
+    """Lift the size limit in decode for this process, if the operator asked (idempotent)."""
 
     if _STATE["on"]:
         return report()
-    if os.environ.get(ROLLBACK_ENV, "").strip().lower() in {"mlx", "0", "off", "false"}:
-        _STATE.update(reason="rollback:" + ROLLBACK_ENV)
+    if os.environ.get(RULE_ENV, "").strip().lower() != DYNAMIC:
+        _STATE.update(reason="off")
         return report()
     try:
         from .. import mlx_process_env
@@ -94,7 +108,7 @@ def enable(reason: str = "runtime") -> dict[str, Any]:
         source = str(mlx_process_env.resolve_command_buffer_mb()[1])
     except Exception:  # noqa: BLE001
         source = ""
-    if source.startswith("operator:") or source.startswith("override:"):
+    if not source.startswith("default") or source == "default:unparsed_override":
         # The operator chose a limit for the whole process: his word stands.
         _STATE.update(reason="operator_set:" + source)
         return report()
@@ -115,33 +129,73 @@ def enable(reason: str = "runtime") -> dict[str, Any]:
     return report()
 
 
-def disable() -> None:
-    """Give MLX its own limit back (tests, and a runtime that unloads)."""
+def restore() -> None:
+    """Give MLX its own limit back until the next decode block."""
 
-    if _STATE["on"] and _STATE["mlx_mb"] and _STATE["lifted"]:
-        _set(_STATE["mlx_mb"])
-    _STATE.update(on=False, reason="disabled", set=None, lifted=False)
+    with _LOCK:
+        if _STATE["on"] and _STATE["lifted"] and _set(_STATE["mlx_mb"]):
+            _STATE["lifted"] = False
+
+
+def disable() -> None:
+    """Give MLX its own limit back and stop (tests, and a runtime that unloads)."""
+
+    with _LOCK:
+        if _STATE["on"]:
+            restore()
+            _STATE.update(on=False, reason="disabled", set=None, lifted=False)
 
 
 def prefill_enter() -> None:
     """A prefill block begins: MLX's own limit until a decode block begins after it."""
 
-    _STATE["prefill_depth"] += 1
-    if _STATE["on"] and _STATE["lifted"] and _set(_STATE["mlx_mb"]):
-        _STATE["lifted"] = False
+    with _LOCK:
+        _STATE["prefill_depth"] += 1
+        restore()
 
 
 def prefill_exit() -> None:
     """The block ends; its chunk is evaluated after it, so the limit does not move here."""
 
-    _STATE["prefill_depth"] = max(0, _STATE["prefill_depth"] - 1)
+    with _LOCK:
+        _STATE["prefill_depth"] = max(0, _STATE["prefill_depth"] - 1)
 
 
 def decode_enter() -> None:
     """A decode block begins outside any prefill block: the size limit is lifted."""
 
-    if _STATE["on"] and not _STATE["lifted"] and _STATE["prefill_depth"] == 0 and _set(LIFTED_MB):
-        _STATE["lifted"] = True
+    if not _STATE["on"]:
+        return
+    with _LOCK:
+        if _STATE["on"] and not _STATE["lifted"] and _STATE["prefill_depth"] == 0 and _set(LIFTED_MB):
+            _STATE["lifted"] = True
+
+
+def restores_mlx_limit(fn):
+    """Decorate a generation: MLX's limit is back when it returns or raises."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            restore()
+
+    return wrapper
+
+
+def with_mlx_limit(fn):
+    """Decorate GPU work that must keep MLX's limit, also while another thread decodes."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        prefill_enter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            prefill_exit()
+
+    return wrapper
 
 
 def report() -> dict[str, Any]:

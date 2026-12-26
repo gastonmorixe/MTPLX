@@ -191,6 +191,7 @@ from mtplx.runtime_options import (
     resolve_api_key,
 )
 from mtplx.draft_lm_head import _install_draft_lm_head
+from mtplx.engine.buffer_limits import with_mlx_limit as _with_mlx_limit
 from mtplx import request_capture
 from mtplx.mlx_process_env import (
     applied_command_buffer_mb as _applied_command_buffer_mb,
@@ -7009,6 +7010,7 @@ async def _materialize_vision_splice_observed(
         observability["vision_tower_s"] = round(float(timing.get("vision_tower_s", 0.0)), 4)
 
 
+@_with_mlx_limit
 def _materialize_vision_splice(
     state: Any,
     images: list[bytes],
@@ -28292,6 +28294,11 @@ def _qwen4_install_reports(state: Any) -> dict[str, Any]:
     stage3 = getattr(runtime, "qwen4_m4_stage3_report", None)
     if isinstance(stage3, dict):
         out["m4_stage3"] = stage3
+    if isinstance(getattr(runtime, "qwen4_buffer_rule_report", None), dict):
+        from mtplx.engine import buffer_limits
+
+        # The state now, not at load: "switches" counts the changes so far.
+        out["buffer_rule"] = buffer_limits.report()
     glue = getattr(runtime, "_mtplx_qwen4_verify_glue", None)
     if isinstance(glue, dict):
         out["verify_glue"] = glue
@@ -42122,6 +42129,9 @@ def create_app(state: ServerState) -> FastAPI:
                     "allocator_after": _mlx_allocator_public_stats(),
                 }
         try:
+            from mtplx.engine import buffer_limits
+
+            buffer_limits.disable()
             state.runtime = None
             state.draft_lm_head = {
                 "installed": False,
@@ -42879,7 +42889,7 @@ def create_app(state: ServerState) -> FastAPI:
             )
         try:
             vectors, spec, prompt_tokens = await asyncio.to_thread(
-                retrieval.embed,
+                _with_mlx_limit(retrieval.embed),
                 texts,
                 model=request.model,
                 instruction=request.instruction,
@@ -42947,7 +42957,7 @@ def create_app(state: ServerState) -> FastAPI:
         documents = _as_text_list(request.documents, field="documents")
         try:
             scores, spec, prompt_tokens = await asyncio.to_thread(
-                retrieval.rerank,
+                _with_mlx_limit(retrieval.rerank),
                 str(request.query),
                 documents,
                 model=request.model,

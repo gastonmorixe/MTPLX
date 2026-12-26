@@ -40,8 +40,8 @@ SWITCHES: tuple[Switch, ...] = (
         "shadow: MLX serves and every round is also replayed and compared",
     ),
     Switch(
-        "MTPLX_DECODE_BUFFER_RULE", "rollback", "MLX's command-buffer size rule inside prefill only",
-        "mlx: MLX's own size rule everywhere, as before (mtplx/engine/buffer_limits.py)",
+        "MTPLX_DECODE_BUFFER_RULE", "lever", "MLX's own command-buffer size rule everywhere",
+        "dynamic: MLX's size rule inside prefill only, qwen4_moe models (mtplx/engine/buffer_limits.py)",
     ),
     Switch(
         "MTPLX_NATIVE_ENGINE_REPLAY", "rollback", "replays",
