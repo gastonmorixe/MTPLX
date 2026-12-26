@@ -1,4 +1,4 @@
-"""CPU-only unit tests for MTPLX-exp polish fixes.
+"""CPU-only unit tests for strict tool calls, lexer limits and the M1/M2 decode defaults.
 
 Covers:
 1. Strict tool calls with tool_choice="required" (both Qwen XML and Hermes JSON,
