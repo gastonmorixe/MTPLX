@@ -254,7 +254,10 @@ until the file can be read. The log names the entry.
 Two servers can open the same directory, but neither sees the other's writes
 in flight. If one deletes a blob that the other is about to reuse, that save is
 dropped and counted in `write_failures`. Entries that are already saved keep
-their blobs. This needs a version with this check in both servers.
+their blobs. This needs a version with this check in both servers. The size
+count of each server follows only its own changes. If the other server removes
+an entry whose blobs are shared, the count can be too low, and the store can be
+over its limit until the next walk.
 
 To inspect or clean a store by hand, with or without a daemon running:
 
