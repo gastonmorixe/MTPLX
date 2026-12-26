@@ -27,7 +27,8 @@ writes).  With that, a runtime that asks for it gets:
   it is what lets the GPU start on the first part of a step while the host
   encodes the rest.
 
-Nothing changes when the native module is missing, when the place could not be
+Nothing changes when the native module is missing or switched off
+(``MTPLX_NATIVE_ENGINE=0``), when the place could not be
 proven, when the operator set MLX's limit himself (``MLX_MAX_MB_PER_BUFFER`` or
 ``MTPLX_MLX_COMMAND_BUFFER_MB``), or when ``MTPLX_DECODE_BUFFER_RULE=mlx`` asks
 for MLX's rule everywhere (the rollback).  Class A: which command buffer a
@@ -60,7 +61,8 @@ def _native() -> Any | None:
     try:
         from . import runtime as _runtime
 
-        if not _runtime.available():
+        # MTPLX_NATIVE_ENGINE=0 promises that the module is never loaded.
+        if _runtime.mode() == "0" or not _runtime.available():
             return None
         return getattr(_runtime.native_module(), "command_buffer_limits", None)
     except Exception:  # noqa: BLE001 - a missing module leaves MLX's rule alone

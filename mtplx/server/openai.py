@@ -28292,6 +28292,11 @@ def _qwen4_install_reports(state: Any) -> dict[str, Any]:
     stage3 = getattr(runtime, "qwen4_m4_stage3_report", None)
     if isinstance(stage3, dict):
         out["m4_stage3"] = stage3
+    if isinstance(getattr(runtime, "qwen4_buffer_rule_report", None), dict):
+        from mtplx.engine import buffer_limits
+
+        # The state now, not at load: "switches" counts the changes so far.
+        out["buffer_rule"] = buffer_limits.report()
     glue = getattr(runtime, "_mtplx_qwen4_verify_glue", None)
     if isinstance(glue, dict):
         out["verify_glue"] = glue

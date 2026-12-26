@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Hashable, Iterator
 
 from .compile_state import compiled_dispatch_scope, current_dispatch_identity
+from .engine import buffer_limits as _buffer_limits
 
 VALID_ATTENTION_PHASES = {
     "prefill",
@@ -124,10 +125,19 @@ def exact_verify(required: bool) -> Iterator[None]:
 
 @contextmanager
 def attention_phase(phase: str | None) -> Iterator[None]:
-    token = _ATTENTION_PHASE.set(normalize_attention_phase(phase))
+    normalized = normalize_attention_phase(phase)
+    token = _ATTENTION_PHASE.set(normalized)
+    # MLX's command-buffer size rule holds in prefill and is lifted in decode.
+    # These calls change nothing until a runtime enables the rule.
+    if normalized == "prefill":
+        _buffer_limits.prefill_enter()
+    elif normalized in ("decode_verify", "ar_decode"):
+        _buffer_limits.decode_enter()
     try:
         yield
     finally:
+        if normalized == "prefill":
+            _buffer_limits.prefill_exit()
         _ATTENTION_PHASE.reset(token)
 
 
