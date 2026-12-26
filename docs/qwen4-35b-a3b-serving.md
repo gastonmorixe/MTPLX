@@ -243,7 +243,7 @@ The two variables `MLX_MAX_OPS_PER_BUFFER` and `MLX_MAX_MB_PER_BUFFER`, default 
 
 - With thinking on, `dynamic` was 2.0% slower than 400 and 400. Its peak memory at 135K tokens was the same as with the default of MLX.
 - With thinking off, the difference between `dynamic` and the default is too small for a claim.
-- Not measured: long answers, images, other Macs. The numbers are from the first version of this change. The limit of MLX now also comes back at the end of each generation, and that was not measured again.
+- Not measured: long answers, images, other Macs. The numbers are from the first version of this change. The limit of MLX now also comes back at the end of each generation, and images, embeddings and rerank always run with it. That was not measured again.
 - To try it, remove `MLX_MAX_MB_PER_BUFFER` and `MLX_MAX_OPS_PER_BUFFER` from the start command and set `MTPLX_DECODE_BUFFER_RULE=dynamic`. It needs the compiled module `mtplx/_engine`. Look at `buffer_rule` in `/health`: `lifted_outside_prefill` must be `true`. If it is not, `reason` says why.
 
 ### Depth 2 against depth 3 (2026-12-08)
