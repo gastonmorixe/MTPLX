@@ -218,7 +218,7 @@ Speed changes from one server start to the next, with a standard deviation of ab
 
 ### MLX buffer limits (2026-12-25)
 
-The two variables `MLX_MAX_OPS_PER_BUFFER` and `MLX_MAX_MB_PER_BUFFER`, default of MLX (50 and 50) against 400 and 400. The code was `f17b723e` plus a test switch that was off in these runs. The text was equal with both settings.
+The two variables `MLX_MAX_OPS_PER_BUFFER` and `MLX_MAX_MB_PER_BUFFER`, default of MLX (50 and 50) against 400 and 400. The code was `f17b723e` plus a test switch that was off in these runs. With thinking off, the text was equal with both settings. With thinking on, the answers that could be compared were equal, but 14 of 36 replies for each setting reached the limit of 256 tokens before the answer started.
 
 | Test | MLX default | 400 and 400 |
 |---|---:|---:|
