@@ -172,7 +172,9 @@ Commit `cbfae9b4`.
 - Servers hold a lock on the cache folder. `mtplx gc --apply` refuses to run
   while a server uses that folder, on any port. `--force` overrides this.
 - `/health` shows `live_file_bytes` and `shared_live_file_bytes`.
-- The size count is exact after an eviction, also when sessions share data. A
+- With one server for each folder, the size count is exact after an eviction,
+  also when sessions share data. No session is removed while the saved sessions
+  fit in the limit. A
   delete checks the manifest under its write lock, so two servers on one folder
   do not delete data of a saved session.
 
@@ -328,6 +330,7 @@ native_extensions/qsa_kernels/qwen4_qsa_sparse_gqa.metal
 pyproject.toml
 scripts/quality_fp16_parent_logitdiff_20260707.py
 tests/test_cold_tier_reconcile.py
+tests/test_cold_tier_transactional_replace.py
 tests/test_death_signature_macos27.py
 tests/test_health_qwen4_install_reports.py
 tests/test_hyper_v3.py
