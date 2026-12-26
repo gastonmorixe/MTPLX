@@ -150,26 +150,28 @@ def _connect(db_path: Path) -> sqlite3.Connection:
 
 
 @contextmanager
-def manifest_frozen(base_dir: Path) -> Iterator[None]:
+def manifest_frozen(base_dir: Path) -> Iterator[sqlite3.Connection | None]:
     """Hold the manifest's write lock: no process can commit a row meanwhile.
 
     A delete reads the rows and unlinks what they do not name inside it, so a
     row another process commits is either seen here, or lands after the unlink,
-    where its writer finds the blob missing. Reads go on.
+    where its writer finds the blob missing. Reads go on. Gives the connection
+    that holds the lock, for a caller that changes a row and commits.
     """
     if not (base_dir / MANIFEST_FILENAME).exists():
-        yield
+        yield None
         return
     conn = _connect(base_dir / MANIFEST_FILENAME)
     try:
         conn.execute("BEGIN IMMEDIATE")
-        yield
+        yield conn
     finally:
         conn.close()
 
 
-def read_entry_blob_hashes(entry_dir: Path) -> set[str]:
-    """The blob digests one entry's ``payload.json`` names.
+def read_entry_blob_sizes(entry_dir: Path) -> dict[str, int]:
+    """The blobs one entry's ``payload.json`` names, with their sizes
+    (-1 where it does not give one).
 
     Raises when it cannot tell: ``OSError`` when the file does not open,
     ``ValueError`` when what it holds is not a payload. "Names no blobs" and
@@ -177,12 +179,20 @@ def read_entry_blob_hashes(entry_dir: Path) -> set[str]:
     """
     text = (entry_dir / "payload.json").read_text(encoding="utf-8")
     try:
-        named = {str(b["sha256"] or "") for b in json.loads(text)["tensor_blobs"].values()}
+        named = {
+            str(blob["sha256"] or ""): int(blob.get("nbytes", -1))
+            for blob in json.loads(text)["tensor_blobs"].values()
+        }
     except (LookupError, TypeError, AttributeError) as exc:
         raise ValueError(f"payload.json is not a payload: {exc!r}") from exc
     if "" in named:
         raise ValueError("payload.json names a blob without its digest")
     return named
+
+
+def read_entry_blob_hashes(entry_dir: Path) -> set[str]:
+    """The digests of ``read_entry_blob_sizes``; raises as it does."""
+    return set(read_entry_blob_sizes(entry_dir))
 
 
 def entry_blob_hashes(entry_dir: Path) -> set[str]:
@@ -435,6 +445,10 @@ class _Walk:
                     self.note_orphan(cand)
                 self.keep_candidate(cand)
             return
+        # Between the batches a request goes first: a restore writes its row
+        # and waits as long as batch follows batch.
+        if self.on_yield is not None:
+            self.on_yield()
         # Any payload read that a change calls for happens here, not while
         # restores and other processes wait for the locks.
         self.refresh_manifest_if_changed()

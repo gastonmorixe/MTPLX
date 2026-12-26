@@ -71,7 +71,7 @@ def _save(tier, name: str, blobs) -> str:
             entry_hash_prefix=entry_id[:2],
             final_dir=final_dir,
             payload_text=text,
-            digests=digests,
+            blobs={digest: len(raw) for digest, raw in blobs},
             metadata={
                 "entry_id": entry_id,
                 "token_hash": entry_id * 2,
@@ -314,6 +314,110 @@ def test_a_save_whose_file_another_process_deleted_is_not_kept(
         _assert_live_blobs_whole(tier)
     finally:
         tier.close()
+
+
+def _sessions_after_an_eviction(tier, monkeypatch, *, cap_bytes, expect):
+    """Evict with a count that is too high, then see the count corrected."""
+    monkeypatch.setattr(cold_tier_module, "DISK_USAGE_CACHE_TTL_S", 0.0)
+    monkeypatch.setattr(cold_tier_module, "DISK_USAGE_SCAN_DUTY_DIVISOR", 0)
+    assert tier._current_bytes_for_cap() > cap_bytes
+    tier._evict_until_room(0, cap_bytes=cap_bytes)
+    assert _entry_ids(tier) == expect, "a session was lost with no need"
+    assert _wait(lambda: not tier._orphan_cleanup_is_running())
+    assert tier._current_bytes_for_cap() == _on_disk(tier) <= cap_bytes
+    _assert_live_blobs_whole(tier)
+
+
+def test_a_blob_another_server_deleted_costs_no_session(tmp_path, monkeypatch):
+    """This server keeps a shared blob on its count with no row. The other one
+    deletes it. The count then stayed 100 KB too high, and each eviction took
+    every session but the one just saved."""
+    tier, other = _open(tmp_path / "bank"), _open(tmp_path / "bank")
+    try:
+        shared = _blob("shared", 100 * KB)
+        _seed(tier, "older", [shared], age_s=90)
+        newer = _seed(tier, "newer", [shared], age_s=80)
+        for server in (tier, other):
+            server._managed_disk_usage(force=True)
+        tier._evict_until_room(0, cap_bytes=50 * KB, protect=frozenset({newer}))
+        other._evict_until_room(0, cap_bytes=1)
+        mine = {
+            _seed(tier, f"mine{i}", [_blob(f"mine{i}-", 10 * KB)], age_s=50 - i)
+            for i in range(5)
+        }
+        _sessions_after_an_eviction(tier, monkeypatch, cap_bytes=60 * KB, expect=mine)
+    finally:
+        tier.close()
+        other.close()
+
+
+def test_orphans_of_a_failed_save_cost_no_session(tmp_path, monkeypatch):
+    """One server: garbage on disk is not paid for with live entries."""
+    tier = _open(tmp_path / "bank")
+    try:
+        live = {
+            _seed(tier, f"s{i}", [_blob(f"s{i}-", 10 * KB)], age_s=50 - i) for i in range(5)
+        }
+        tier._managed_disk_usage(force=True)
+        orphan = _blob("orphan", 100 * KB)
+        tier._write_blob(*orphan)
+        tier._note_left_behind(100 * KB)
+        _sessions_after_an_eviction(tier, monkeypatch, cap_bytes=60 * KB, expect=live)
+    finally:
+        tier.close()
+
+
+def _live_bytes(tier) -> int:
+    with tier._connect() as conn:
+        dirs = [tier.base_dir / row[0] for row in conn.execute("SELECT entry_dir FROM entries")]
+    blobs: dict[str, int] = {}
+    for entry_dir in dirs:
+        blobs.update(reconcile_module.read_entry_blob_sizes(entry_dir))
+    return sum(blobs.values()) + sum((d / "payload.json").stat().st_size for d in dirs)
+
+
+def test_no_eviction_of_two_servers_goes_further_than_the_limit(tmp_path, monkeypatch):
+    """Two tiers with their own locks and counts, as two servers have. At each
+    retired row, with the manifest frozen, the store was over the limit."""
+    tiers = [_open(tmp_path / "bank") for _ in range(2)]
+    pool, stop, errors, needless, retired = _pool(), threading.Event(), [], [], []
+    retire = SessionBankColdTier._retire_entry_row
+
+    def checked(self, row, blobs=None, conn=None):
+        if conn is not None:
+            retired.append(1)
+            if _live_bytes(self) <= 20 * KB:
+                needless.append(row["entry_id"])
+        return retire(self, row, blobs, conn)
+
+    monkeypatch.setattr(SessionBankColdTier, "_retire_entry_row", checked)
+
+    def serve(number):
+        rng, tier, index = random.Random(number), tiers[number], 0
+        try:
+            while not stop.is_set():
+                _save(tier, f"v{number}-{index}", rng.sample(pool, rng.randrange(1, 9)))
+                tier._evict_until_room(0, cap_bytes=20 * KB)
+                index += 1
+        except Exception as exc:  # reported by the assert below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=serve, args=(number,)) for number in range(2)]
+    try:
+        for thread in threads:
+            thread.start()
+        time.sleep(3)
+        stop.set()
+        for thread in threads:
+            thread.join(60)
+        assert not errors
+        assert len(retired) > 20 and not needless
+        assert _entry_ids(tiers[0])
+        _assert_live_blobs_whole(tiers[0])
+    finally:
+        stop.set()
+        for tier in tiers:
+            tier.close()
 
 
 def test_two_processes_on_one_store_lose_no_blob_of_a_live_entry(tmp_path):

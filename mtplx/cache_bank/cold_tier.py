@@ -50,8 +50,7 @@ from .reconcile import (
     manifest_entry_dirs as _manifest_entry_dirs_of,
     manifest_frozen,
     prune_empty_parents as _prune_empty_parents_of,
-    read_entry_blob_hashes,
-    read_entry_blob_hashes,
+    read_entry_blob_sizes,
     reconcile_store,
     STORE_LOCK_FILENAME,
 )
@@ -119,8 +118,8 @@ DISK_USAGE_SCAN_DUTY_DIVISOR = 20
 DISK_USAGE_SCAN_YIELD_EVERY_FILES = 4096
 # With an age limit set, how often the writer thread looks for expired entries.
 AGE_EXPIRY_INTERVAL_S = 600.0
-# Bound on the index of the blobs each entry names: 8 bytes per blob, about
-# 0.3 MB for an entry of 40,000 blobs.
+# Bound on the index of the blobs each entry names: 16 bytes per blob, about
+# 0.6 MB for an entry of 40,000 blobs.
 _BLOB_KEYS_MAX_BYTES = 64 * 1024**2
 # An encode unit (one eval plus one host copy of at most 32 MiB) that takes
 # this long is reported: it is the bound on how long a request waits.
@@ -137,6 +136,54 @@ def _blob_keys_of(digests: Iterable[str]) -> np.ndarray:
     """
     text = "".join(digest[:16].ljust(16, "0") for digest in digests)
     return np.frombuffer(bytes.fromhex(text), dtype=">u8").astype(np.uint64)
+
+
+@dataclass(frozen=True)
+class _EntryBlobs:
+    """What one payload.json names: sorted blob keys and, in the same order,
+    the blob sizes. ``identity`` is (inode, mtime, size) of the file read."""
+
+    identity: tuple[int, int, int]
+    keys: np.ndarray
+    sizes: np.ndarray
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.keys.nbytes + self.sizes.nbytes)
+
+
+class _LiveBytes:
+    """The bytes a set of entries holds on disk, each shared blob once.
+
+    Follows the entries it is shown: one that goes costs a search of its own
+    keys, and only a new one sorts everything again.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[str, _EntryBlobs] = {}
+        self._keys = self._uses = self._sizes = np.empty(0, dtype=np.int64)
+        self._blob_bytes = 0
+
+    def of(self, entries: dict[str, _EntryBlobs]) -> int:
+        if any(self._entries.get(name) is not blobs for name, blobs in entries.items()):
+            self._entries = dict(entries)
+            self._keys, first, self._uses = np.unique(
+                np.concatenate([blobs.keys for blobs in entries.values()]),
+                return_index=True,
+                return_counts=True,
+            )
+            sizes = np.concatenate([blobs.sizes for blobs in entries.values()])
+            self._sizes = sizes[first]
+            self._blob_bytes = int(self._sizes.sum())
+        for name in self._entries.keys() - entries.keys():
+            at = np.searchsorted(self._keys, self._entries.pop(name).keys)
+            self._uses[at] -= 1
+            self._blob_bytes -= int(self._sizes[at[self._uses[at] == 0]].sum())
+        return self._blob_bytes + sum(blobs.identity[2] for blobs in entries.values())
+
+
+def _blob_sizes(tensor_blobs: dict[str, dict[str, Any]]) -> dict[str, int]:
+    return {str(blob["sha256"]): int(blob["nbytes"]) for blob in tensor_blobs.values()}
 
 
 def _named_by(keys: np.ndarray, entries: Iterable[np.ndarray]) -> np.ndarray:
@@ -568,9 +615,9 @@ class SessionBankColdTier:
         # was waiting to; that cleanup's census must not subtract them again.
         self._found_gone_bytes_total = 0
         self._store_epoch = 0
-        # entry_id -> (payload.json identity, sorted blob keys). Reading a
+        # What each payload.json names, by entry_id. Reading a
         # payload is 0.1 s for 40,000 blobs, and every eviction needs them all.
-        self._blob_keys: dict[str, tuple[tuple[int, int, int], np.ndarray]] = {}
+        self._blob_keys: dict[str, _EntryBlobs] = {}
         self._blob_keys_bytes = 0
         self._blob_keys_lock = threading.Lock()
         # Bumped by every store mutation (write commit, eviction, archive,
@@ -1115,6 +1162,7 @@ class SessionBankColdTier:
                 has_recurrent=bool(getattr(entry, "has_recurrent", False)),
             )
         except ColdEncodeInterrupted:
+            self._note_left_behind(written_state["physical"])
             self._inc("encode_yields_foreground")
             if raise_on_yield:
                 raise
@@ -1123,9 +1171,11 @@ class SessionBankColdTier:
             # A blob write the disk refused (ENOSPC, EIO). Nothing of this
             # entry is restorable yet; its blobs are orphans for the
             # cleanup, and the copy it was replacing is untouched.
+            self._note_left_behind(written_state["physical"])
             self._record_write_failure(entry_id, len(token_ids), exc)
             return False
         except Exception as exc:
+            self._note_left_behind(written_state["physical"])
             self._inc("skipped_serialize_error")
             logger.warning(
                 "SessionBank SSD spill skipped: %s: %s", type(exc).__name__, exc
@@ -1166,7 +1216,7 @@ class SessionBankColdTier:
             entry_hash_prefix=entry_hash_prefix,
             final_dir=final_dir,
             payload_text=payload_text,
-            digests=claimed_digests,
+            blobs=_blob_sizes(tensor_blobs),
             metadata=metadata,
             prefix_len=len(token_ids),
         )
@@ -2374,22 +2424,30 @@ class SessionBankColdTier:
             # bounds the bandwidth-contention window to one blob write
             # (gate254-c4s: an entry-granular pause left the 2.5 GB write
             # straddling the arrival).
+            added = 0
             for name, raw in pending.tensors.items():
                 self._pause_for_foreground()
                 if self._stop.is_set():
+                    self._note_left_behind(added)
                     return False
                 blob = tensor_blobs[name]
                 try:
                     wrote = self._write_blob(blob["sha256"], raw)
                 except OSError as exc:
+                    self._note_left_behind(added)
                     self._record_write_failure(pending.entry_id, prefix_len, exc)
                     return False
-                if not wrote:
+                if wrote:
+                    added += len(raw)
+                else:
                     self._inc("deduped_blob_hits")
             metadata = dict(pending.metadata)
             metadata["logical_nbytes"] = int(logical_bytes)
-            metadata["physical_nbytes"] = int(pending_bytes)
-            metadata["deduped_nbytes"] = max(0, int(logical_bytes) - int(pending_bytes))
+            # What this write added. The plan can differ: another save may have
+            # written a blob since, or a delete may have taken one.
+            added += len(payload_text.encode("utf-8"))
+            metadata["physical_nbytes"] = int(added)
+            metadata["deduped_nbytes"] = max(0, int(logical_bytes) - int(added))
             # Phase 3 (under lock): payload directory, then the manifest
             # row, the commit point.
             outcome = self._install_entry(
@@ -2397,7 +2455,7 @@ class SessionBankColdTier:
                 entry_hash_prefix=entry_hash_prefix,
                 final_dir=final_dir,
                 payload_text=payload_text,
-                digests={str(blob["sha256"]) for blob in tensor_blobs.values()},
+                blobs=_blob_sizes(tensor_blobs),
                 metadata=metadata,
                 prefix_len=prefix_len,
             )
@@ -2483,10 +2541,11 @@ class SessionBankColdTier:
                 try:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     write_file(temp_path, raw)
+                    temp_path.rename(path)
                     break
                 except OSError as exc:
                     # A delete pruned the now-empty prefix directory between
-                    # the mkdir and the write; it is ours to remake. macOS
+                    # the mkdir and the rename; it is ours to remake. macOS
                     # says EINVAL while the directory is being removed.
                     pruned = isinstance(exc, FileNotFoundError) or exc.errno in (
                         errno.EINVAL,
@@ -2494,11 +2553,6 @@ class SessionBankColdTier:
                     )
                     if not pruned or attempt == 4:
                         raise
-            try:
-                temp_path.rename(path)
-            except FileExistsError:
-                temp_path.unlink(missing_ok=True)
-                return False
         except OSError:
             # A write the disk refused (ENOSPC) leaves a partial temp file
             # that would hold its bytes for the reconcile's hour-long temp
@@ -2527,6 +2581,10 @@ class SessionBankColdTier:
         eviction run for 89 seconds alongside the next two app replies.
         So the blobs each entry names are indexed (_entry_blob_keys), and a
         victim makes only the room of the blobs whose last reference it held.
+        The count is this process's own history. Another server on the store
+        deletes blobs it cannot see, so before each victim what the live
+        entries hold is added up from the index: if that fits, no entry goes,
+        and a cleanup takes the orphans or corrects the count.
         What another pass is about to delete counts as room already made.
         ``protect`` names entries that must survive this pass (the entry a
         write has just installed).
@@ -2545,7 +2603,7 @@ class SessionBankColdTier:
                     "FROM entries ORDER BY last_access_s ASC"
                 ).fetchall()
             )
-        memo: dict[str, tuple[tuple[int, int, int], np.ndarray]] = {}
+        memo: dict[str, _EntryBlobs] = {}
         _, unreadable = self._live_blob_keys(memo, on_yield=yield_work)
         if unreadable:
             # Nothing can be deleted while one of these rows is live, so no
@@ -2563,12 +2621,17 @@ class SessionBankColdTier:
         garbage: set[str] = set()
         pending: set[str] = set()
         deleted = False
+        live_bytes = _LiveBytes()
+        live_bytes.of(memo)  # The one large sort, before any lock is taken.
         try:
             for row in rows:
                 yield_work()
                 if self._stop.is_set():
                     return False
-                with self._base_lock:
+                blobs = self._victim_blobs(row)
+                # Frozen, so that two servers cannot both find the store one
+                # entry too large and each retire one.
+                with self._base_lock, manifest_frozen(self.base_dir) as conn:
                     if str(row["entry_id"]) in protect:
                         continue
                     # A concurrent spill may be reusing this entry. Its
@@ -2580,7 +2643,14 @@ class SessionBankColdTier:
                     # Another pass may have made the room since the last look.
                     if self._current_bytes_for_cap(required) + required <= cap:
                         break
-                    self._retire_for_deletion(row, memo, garbage, pending)
+                    live, _ = self._live_blob_keys(memo)
+                    if live_bytes.of({name: memo[name] for name in live}) + required <= cap:
+                        self._recount_when_due()
+                        break
+                    if not self._retire_for_deletion(row, blobs, memo, garbage, conn):
+                        continue
+                    live.pop(str(row["entry_id"]), None)
+                    self._note_pending(blobs, live.values(), pending)
                     self._inc("entries_evicted")
                     current = self._current_bytes_for_cap(required)
                 if current + required <= cap:
@@ -2603,35 +2673,57 @@ class SessionBankColdTier:
                 self._abandon_pending(pending)
                 self._start_orphan_cleanup()
 
+    def _victim_blobs(self, row: sqlite3.Row) -> dict[str, int]:
+        """The blobs of an entry about to go, read before the store lock is
+        taken. Empty when unreadable: the entry must still be retirable."""
+        try:
+            return read_entry_blob_sizes(self.base_dir / str(row["entry_dir"]))
+        except (OSError, ValueError):
+            return {}
+
+    def _recount_when_due(self) -> None:
+        """Start the cleanup that corrects the count, at the pace of the
+        walks for /health at most: it reads the whole store."""
+        with self._disk_usage_lock:
+            cached = self._disk_usage_cache
+            due = cached is None or self._rescan_interval_elapsed_locked(cached, time.time())
+        if due:
+            self._start_orphan_cleanup()
+
     def _retire_for_deletion(
         self,
         row: sqlite3.Row,
-        memo: dict[str, tuple[tuple[int, int, int], np.ndarray]],
+        blobs: dict[str, int],
+        memo: dict[str, _EntryBlobs],
         garbage: set[str],
-        pending: set[str],
+        conn: sqlite3.Connection | None = None,
     ) -> bool:
-        """Retire a victim under _base_lock: its blobs join ``garbage``, and
-        those no live entry or write in flight names any more ``pending``.
-        False when a live payload cannot be read, so that nothing is known."""
-        digests = sorted(self._retire_entry_row(row))
-        memo.pop(str(row["entry_id"]), None)
-        garbage.update(digests)
-        live, unreadable = self._live_blob_keys(memo)
-        if unreadable:
+        """Retire a victim under _base_lock; its blobs join ``garbage``. False
+        when another process retired it first."""
+        if self._retire_entry_row(row, blobs, conn) is None:
             return False
-        named = _named_by(_blob_keys_of(digests), live.values())
-        sizes = {
-            digest: self._blob_bytes(digest)
-            for digest, kept in zip(digests, named.tolist())
-            if not kept and digest not in self._inflight_blob_hashes
-        }
-        with self._disk_usage_lock:
-            for digest, nbytes in sizes.items():
-                if digest not in self._pending_free:
-                    self._pending_free[digest] = nbytes
-                    self._pending_free_bytes += nbytes
-                    pending.add(digest)
+        memo.pop(str(row["entry_id"]), None)
+        garbage.update(blobs)
         return True
+
+    def _note_pending(
+        self, blobs: dict[str, int], live: Iterable[np.ndarray], pending: set[str]
+    ) -> None:
+        """Enter a victim's blobs in the ledger of what a pass will delete,
+        but for those a live entry or a write in flight names."""
+        named = _named_by(_blob_keys_of(blobs), live).tolist()
+        with self._disk_usage_lock:
+            for (digest, nbytes), kept in zip(blobs.items(), named):
+                if (
+                    kept
+                    or digest in self._inflight_blob_hashes
+                    or digest in self._pending_free
+                ):
+                    continue
+                nbytes = nbytes if nbytes >= 0 else self._blob_bytes(digest)
+                self._pending_free[digest] = nbytes
+                self._pending_free_bytes += nbytes
+                pending.add(digest)
 
     def _pop_pending(self, digests: Iterable[str]) -> list[int]:
         """Take digests out of the pending ledger; the sizes that were in it."""
@@ -2651,52 +2743,60 @@ class SessionBankColdTier:
         self._note_orphans(self._pop_pending(digests))
 
     def _remember_blob_keys(
-        self, entry_id: str, entry_dir: Path, keys: np.ndarray
-    ) -> tuple[tuple[int, int, int], np.ndarray]:
+        self, entry_id: str, entry_dir: Path, blobs: dict[str, int]
+    ) -> _EntryBlobs:
         stat = (entry_dir / "payload.json").stat()
-        known = ((stat.st_ino, stat.st_mtime_ns, stat.st_size), keys)
+        keys = _blob_keys_of(blobs)
+        order = np.argsort(keys)
+        sizes = [
+            nbytes if nbytes >= 0 else self._blob_bytes(digest)
+            for digest, nbytes in blobs.items()
+        ]
+        known = _EntryBlobs(
+            (stat.st_ino, stat.st_mtime_ns, stat.st_size),
+            keys[order],
+            np.array(sizes, dtype=np.int64)[order],
+        )
         self._forget_blob_keys(entry_id)
         with self._blob_keys_lock:
             # A full index keeps its residents, as _row_token_ids does.
-            if self._blob_keys_bytes + keys.nbytes <= _BLOB_KEYS_MAX_BYTES:
+            if self._blob_keys_bytes + known.nbytes <= _BLOB_KEYS_MAX_BYTES:
                 self._blob_keys[entry_id] = known
-                self._blob_keys_bytes += keys.nbytes
+                self._blob_keys_bytes += known.nbytes
         return known
 
     def _forget_blob_keys(self, entry_id: str) -> None:
         with self._blob_keys_lock:
             old = self._blob_keys.pop(entry_id, None)
             if old is not None:
-                self._blob_keys_bytes -= old[1].nbytes
+                self._blob_keys_bytes -= old.nbytes
 
     def _entry_blob_keys(
         self,
         row: sqlite3.Row,
-        memo: dict[str, tuple[tuple[int, int, int], np.ndarray]],
+        memo: dict[str, _EntryBlobs],
     ) -> np.ndarray:
         """The sorted keys of the blobs an entry names, read once per payload.
 
         ``memo`` holds one pass's own, so that a store too large for the index
         still reads each payload once per pass. Raises as
-        ``read_entry_blob_hashes`` does.
+        ``read_entry_blob_sizes`` does.
         """
         entry_id = str(row["entry_id"])
         entry_dir = self.base_dir / str(row["entry_dir"])
         stat = (entry_dir / "payload.json").stat()
         identity = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         known = memo.get(entry_id) or self._blob_keys.get(entry_id)
-        if known is None or known[0] != identity:
+        if known is None or known.identity != identity:
             known = self._remember_blob_keys(
-                entry_id,
-                entry_dir,
-                np.sort(_blob_keys_of(read_entry_blob_hashes(entry_dir))),
+                entry_id, entry_dir, read_entry_blob_sizes(entry_dir)
             )
         memo[entry_id] = known
-        return known[1]
+        return known.keys
 
     def _live_blob_keys(
         self,
-        memo: dict[str, tuple[tuple[int, int, int], np.ndarray]],
+        memo: dict[str, _EntryBlobs],
         *,
         on_yield: Callable[[], None] | None = None,
     ) -> tuple[dict[str, np.ndarray], list[sqlite3.Row]]:
@@ -2790,7 +2890,7 @@ class SessionBankColdTier:
                 unreadable,
             )
             return True
-        memo: dict[str, tuple[tuple[int, int, int], np.ndarray]] = {}
+        memo: dict[str, _EntryBlobs] = {}
         garbage: set[str] = set()
         pending: set[str] = set()
         deleted = False
@@ -2799,6 +2899,7 @@ class SessionBankColdTier:
                 self._pause_for_foreground()
                 if self._stop.is_set():
                     return not garbage
+                blobs = self._victim_blobs(row)
                 with self._base_lock:
                     if str(row["entry_dir"]) in self._inflight_entry_dirs:
                         continue
@@ -2808,10 +2909,13 @@ class SessionBankColdTier:
                             f"SELECT 1 {expired} AND entry_id = ?", (cutoff, row["entry_id"])
                         ).fetchone():
                             continue
-                    readable = self._retire_for_deletion(row, memo, garbage, pending)
+                    if not self._retire_for_deletion(row, blobs, memo, garbage):
+                        continue
                     self._inc("entries_expired")
-                if not readable:
-                    return False
+                    live, unreadable = self._live_blob_keys(memo)
+                    if unreadable:
+                        return False
+                    self._note_pending(blobs, live.values(), pending)
             deleted = self._delete_unreferenced_blobs(garbage, memo=memo)
             return deleted
         finally:
@@ -2943,7 +3047,7 @@ class SessionBankColdTier:
         entry_hash_prefix: str,
         final_dir: Path,
         payload_text: str,
-        digests: set[str],
+        blobs: dict[str, int],
         metadata: dict[str, Any],
         prefix_len: int,
     ) -> str:
@@ -2955,10 +3059,14 @@ class SessionBankColdTier:
         the SQLite write, what this call created is set aside and the store
         is as it was before the entry was written.
         """
+        # Without its row, what this write added is on disk with no booking.
+        payload_bytes = len(payload_text.encode("utf-8"))
+        added_blob_bytes = int(metadata.get("physical_nbytes") or 0) - payload_bytes
         with self._base_lock:
             if final_dir.exists():
                 if self._entry_in_manifest(entry_id):
                     self._touch_entry(entry_id)
+                    self._note_left_behind(added_blob_bytes)
                     return _INSTALL_PRESENT
                 self._archive_orphan_entry_dir(final_dir, entry_id)
             temp_parent = self.base_dir / "entries" / entry_hash_prefix
@@ -2976,9 +3084,7 @@ class SessionBankColdTier:
                 self._insert_manifest(metadata)
                 # Past the commit point: without this the payload is read later.
                 with suppress(OSError):
-                    self._remember_blob_keys(
-                        entry_id, final_dir, np.sort(_blob_keys_of(digests))
-                    )
+                    self._remember_blob_keys(entry_id, final_dir, blobs)
             except (OSError, sqlite3.Error) as exc:
                 try:
                     if renamed:
@@ -2997,18 +3103,19 @@ class SessionBankColdTier:
                         type(cleanup_exc).__name__,
                         cleanup_exc,
                     )
+                self._note_left_behind(added_blob_bytes + payload_bytes * renamed)
                 self._record_write_failure(entry_id, prefix_len, exc)
                 return _INSTALL_FAILED
             finally:
                 self._invalidate_disk_usage_cache()
         # Another process does not see this write's claims and may have deleted
         # a file it needs. From the row on it cannot, so one look is enough.
-        blobs = f"{self.base_dir}/blobs"
+        blobs_dir = f"{self.base_dir}/blobs"
         missing = sum(
             not os.path.exists(path)
             for path in (
                 f"{final_dir}/payload.json",
-                *(f"{blobs}/{digest[:2]}/{digest}.bin" for digest in digests),
+                *(f"{blobs_dir}/{digest[:2]}/{digest}.bin" for digest in blobs),
             )
         )
         if missing:
@@ -3132,6 +3239,16 @@ class SessionBankColdTier:
             self._unbooked_change_bytes += int(nbytes)
             self._removed_bytes_total += max(0, -int(nbytes))
 
+    def _note_left_behind(self, nbytes: int) -> None:
+        """Blobs a save wrote before it gave up. No row books them: a retry
+        finds them on disk and books only what it adds itself."""
+        if nbytes <= 0:
+            return
+        with self._disk_usage_lock:
+            self._unbooked_change_bytes += int(nbytes)
+            self._added_bytes_total += int(nbytes)
+        self._invalidate_disk_usage_cache()
+
     def _note_orphans(self, sizes: list[int]) -> None:
         """Count blobs a stopped eviction left behind as reclaimable."""
         with self._disk_usage_lock:
@@ -3194,21 +3311,31 @@ class SessionBankColdTier:
     def _delete_entry_row(self, row: sqlite3.Row) -> None:
         with self._base_lock:
             blob_hashes = self._retire_entry_row(row)
-        self._delete_unreferenced_blobs(blob_hashes)
+        self._delete_unreferenced_blobs(blob_hashes or set())
 
-    def _retire_entry_row(self, row: sqlite3.Row) -> set[str]:
+    def _retire_entry_row(
+        self,
+        row: sqlite3.Row,
+        blobs: Iterable[str] | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> set[str] | None:
         """Remove the small entry record under _base_lock, retaining blobs.
 
         The manifest row goes first. A row must never name a directory that
         is gone (a restore would find the row and fail on the missing
         payload), while a directory no row names is garbage the reconcile
         already removes; a process killed between the two leaves only that.
+        ``blobs`` are its digests when already read, ``conn`` the connection
+        that has the manifest frozen. None when the row was gone: another
+        process retired the entry, so nothing is counted here.
         """
         entry_id = str(row["entry_id"])
         entry_dir = self.base_dir / str(row["entry_dir"])
-        blob_hashes = self._entry_blob_hashes(entry_dir)
-        with self._connect() as conn:
-            conn.execute("DELETE FROM entries WHERE entry_id = ?", (entry_id,))
+        blob_hashes = self._entry_blob_hashes(entry_dir) if blobs is None else set(blobs)
+        with conn or self._connect() as conn:
+            deleted = conn.execute("DELETE FROM entries WHERE entry_id = ?", (entry_id,))
+        if not deleted.rowcount:
+            return None
         # What the row booked is on disk until it is deleted, here and in
         # _delete_unreferenced_blobs.
         self._note_unbooked(int(row["physical_nbytes"] or row["nbytes"] or 0))
@@ -3270,7 +3397,7 @@ class SessionBankColdTier:
         candidate_hashes: set[str],
         *,
         on_yield: Callable[[], None] | None = None,
-        memo: dict[str, tuple[tuple[int, int, int], np.ndarray]] | None = None,
+        memo: dict[str, _EntryBlobs] | None = None,
     ) -> bool:
         """Delete the candidates nothing names; False when it stopped early,
         as it does while a live payload cannot be read."""

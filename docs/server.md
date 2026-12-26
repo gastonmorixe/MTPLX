@@ -239,7 +239,10 @@ live entries hold. `shared_live_file_bytes` is the part of it that was written
 by an entry since removed: other entries still use it, so it is not garbage.
 
 The size count follows each eviction and each delete, also for shared blobs,
-with no walk of the store.
+with no walk of the store. An entry is evicted only while the live entries
+themselves are over the limit. If only orphans are over it, or if another
+server changed the store, a cleanup runs instead, at most as often as the walks
+for `/health`. Until then the store can be over its limit.
 
 While the `payload.json` of an entry cannot be read, no blob is deleted, because
 any of them can belong to that entry. If the file is missing or damaged, the

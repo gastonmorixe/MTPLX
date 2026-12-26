@@ -15,12 +15,12 @@ Contract pinned here:
   live entry or a write in flight names;
 - payloads are read a fixed number of times per eviction, never per victim;
 - wrong bookings in an old manifest, low or high, heal at the start census;
+- blobs a save wrote before it gave up are counted, once, also after a retry;
 - live bytes no row books and true orphans are separate figures.
 """
 
 from __future__ import annotations
 
-import json
 import random
 import threading
 import time
@@ -151,14 +151,14 @@ def test_payload_reads_do_not_grow_with_the_number_of_victims(tier, monkeypatch)
         _seed(tier, f"e{index}", [_blob(f"b{index}-", 10 * KB)], age_s=100 - index)
     tier._managed_disk_usage(force=True)
     reads = [0]
-    original = reconcile_module.read_entry_blob_hashes
+    original = reconcile_module.read_entry_blob_sizes
 
     def counted(entry_dir):
         reads[0] += 1
         return original(entry_dir)
 
-    monkeypatch.setattr(reconcile_module, "read_entry_blob_hashes", counted)
-    monkeypatch.setattr(cold_tier_module, "read_entry_blob_hashes", counted)
+    monkeypatch.setattr(reconcile_module, "read_entry_blob_sizes", counted)
+    monkeypatch.setattr(cold_tier_module, "read_entry_blob_sizes", counted)
     assert tier._evict_until_room(0, cap_bytes=25 * KB) is True
     assert len(_entry_ids(tier)) == 2
     # One index of all 12, and the full list of each of the 10 victims.
@@ -211,6 +211,53 @@ def test_the_newer_entry_restores_after_the_older_one_is_evicted(tier, writer):
     assert record is not None and record.entry_id == newer_id
     assert mx.array_equal(record.cache_snapshot.states[0], _KV(1280).state).item()
     assert tier._current_bytes_for_cap() == _on_disk(tier)
+
+
+@pytest.mark.parametrize("fault", ("yield", "disk", "encode", "rename", "row"))
+@pytest.mark.parametrize("writer", ("spill", "staged"))
+def test_what_a_failed_save_left_behind_is_counted_once(tier, monkeypatch, writer, fault):
+    if writer == "staged" and fault in ("yield", "encode"):
+        pytest.skip("the writer thread gets finished bytes")
+    assert tier.spill_entry(_entry(40, 1024))
+    tier._managed_disk_usage(force=True)
+    write, wrote = tier._write_blob, []
+    errors = {"yield": ColdEncodeInterrupted(), "disk": OSError(28, "full"), "encode": KeyError()}
+
+    def failing_write(digest, raw):
+        if len(wrote) == 2 and fault in errors:
+            raise errors[fault]
+        added = write(digest, raw)
+        if added:
+            wrote.append(len(raw))
+        return added
+
+    def fail(*_args, **_kwargs):
+        raise OSError(28, "full")
+
+    def save():
+        entry = _entry(72, 2560)
+        if writer == "spill":
+            return tier.spill_entry(entry)
+        assert tier.put_entry(entry) and tier.flush(timeout_s=30)
+        return tier.is_published(entry)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tier, "_write_blob", failing_write)
+        if fault == "rename":
+            patch.setattr(cold_tier_module.tempfile, "mkdtemp", fail)
+        elif fault == "row":
+            patch.setattr(tier, "_insert_manifest", fail)
+        assert not save()
+    assert wrote
+    assert tier._current_bytes_for_cap() == _on_disk(tier)
+
+    # The retry reuses those blobs: not too high now, nor after they go.
+    assert save()
+    assert tier._current_bytes_for_cap() == _on_disk(tier)
+    tier._cleanup_untracked_cache_once()
+    assert tier._current_bytes_for_cap() == _on_disk(tier)
+    tier._evict_until_room(0, cap_bytes=1)
+    assert tier._current_bytes_for_cap() == _on_disk(tier) == 0
 
 
 def test_a_spill_that_adds_no_blob_books_only_its_payload(tier):

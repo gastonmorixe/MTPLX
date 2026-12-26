@@ -362,7 +362,7 @@ def test_no_orphan_cleanup_follows_a_start_pass_that_failed_after_a_retire(
     _on_read(monkeypatch, _payload(tier, live), fail_after_retire)
     retire = SessionBankColdTier._retire_entry_row
 
-    def retire_then_fail(self, row):
+    def retire_then_fail(self, row, *args):
         failed.append(row["entry_id"])
         if fault == "rmtree":
 
@@ -371,8 +371,8 @@ def test_no_orphan_cleanup_follows_a_start_pass_that_failed_after_a_retire(
 
             with monkeypatch.context() as patch:
                 patch.setattr(cold_tier_module.shutil, "rmtree", no_rmtree)
-                return retire(self, row)
-        retire(self, row)
+                return retire(self, row, *args)
+        retire(self, row, *args)
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(SessionBankColdTier, "_retire_entry_row", retire_then_fail)

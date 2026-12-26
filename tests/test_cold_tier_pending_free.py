@@ -378,14 +378,14 @@ def test_a_row_that_books_too_much_stays_healed_after_a_change(tier):
 
 def _count_reads(monkeypatch):
     reads = []
-    original = reconcile_module.read_entry_blob_hashes
+    original = reconcile_module.read_entry_blob_sizes
 
     def read(entry_dir):
         reads.append(entry_dir.name)
         return original(entry_dir)
 
-    monkeypatch.setattr(reconcile_module, "read_entry_blob_hashes", read)
-    monkeypatch.setattr(cold_tier_module, "read_entry_blob_hashes", read)
+    monkeypatch.setattr(reconcile_module, "read_entry_blob_sizes", read)
+    monkeypatch.setattr(cold_tier_module, "read_entry_blob_sizes", read)
     return reads
 
 
@@ -444,7 +444,7 @@ def test_a_rewritten_payload_is_read_again(tier, monkeypatch):
 
 
 def test_the_payload_index_is_bounded(tier, monkeypatch):
-    monkeypatch.setattr(cold_tier_module, "_BLOB_KEYS_MAX_BYTES", 2 * 8)
+    monkeypatch.setattr(cold_tier_module, "_BLOB_KEYS_MAX_BYTES", 2 * 16)
     ids = _four(tier)
     assert set(tier._live_blob_keys({})[0]) == set(ids)
     assert len(tier._blob_keys) == 2

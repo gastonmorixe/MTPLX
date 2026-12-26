@@ -562,6 +562,46 @@ def test_stale_temp_files_are_garbage_and_fresh_ones_are_not(tmp_path):
     assert fresh.exists() and not stale.exists()
 
 
+def test_the_cleanup_gives_way_before_each_batch_of_deletes(tmp_path, monkeypatch):
+    """A restore writes its row; batch after batch kept it waiting."""
+    cold = _open(tmp_path)
+    try:
+        _plant_orphans(cold.base_dir, blobs=3)
+        order: list[str] = []
+        settle = reconcile_module._Walk.settle_locked
+
+        def settled(self, candidates):
+            order.append("delete")
+            settle(self, candidates)
+
+        monkeypatch.setattr(reconcile_module._Walk, "settle_locked", settled)
+        monkeypatch.setattr(cold, "_pause_for_foreground", lambda: order.append("yield"))
+        assert cold._cleanup_untracked_cache_once()["files_deleted"] > 0
+        deletes = [i for i, step in enumerate(order) if step == "delete"]
+        assert deletes and all(order[i - 1] == "yield" for i in deletes)
+    finally:
+        cold.close()
+
+
+def test_a_blob_write_survives_a_folder_pruned_before_its_rename(tmp_path, monkeypatch):
+    cold = _open(tmp_path)
+    rename, failed = Path.rename, []
+
+    def prune_first(self, target):
+        if not failed and self.name.startswith(".ab"):
+            failed.append(self)
+            self.unlink()
+            self.parent.rmdir()
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", prune_first)
+    try:
+        assert cold._write_blob("ab" + "0" * 62, b"payload") is True
+        assert failed and cold._blob_path("ab" + "0" * 62).read_bytes() == b"payload"
+    finally:
+        cold.close()
+
+
 def test_writer_survives_a_pruned_prefix_directory(tmp_path):
     cold = _open(tmp_path)
     try:
