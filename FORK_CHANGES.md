@@ -198,6 +198,14 @@ measurements of 2026-12-08 and recommends MTP depth 3.
 There are new tests for most of these changes. Some upstream tests were also
 changed, and the list below names them.
 
+### Repairs found by the test suite
+
+- **Inkling on M1.** The sampler uses the precise `log`, and the MXFP8 scale is
+  an exact power of two. Qwen4 does not use this code.
+- **Cache memory.** With `MTPLX_ONE_COPY=0`, the old cache bucket of a layer is
+  released before the next layer is copied. The default does not use this step.
+- **Python 3.14.** An MLX header folder that cannot be read is reported.
+
 ## Measured speed
 
 All values are from one M1 Ultra with 64 GB and the pack
@@ -229,7 +237,7 @@ memory: about 3.7 GiB more at the peak of a 135K-token prefill.
 
 ## Modified upstream files
 
-Files that exist in `b16e30ee` and are different at `67c08546`. New files are
+Files that exist in `b16e30ee` and are different on `qwen4`. New files are
 not in this list. To see them, run
 `git diff --diff-filter=A --name-only b16e30ee..qwen4`.
 
@@ -274,6 +282,7 @@ mtplx/kernels/gdn_prefill_prework.py
 mtplx/kernels/gdn_step_fused.py
 mtplx/kernels/hc_prefill.py
 mtplx/kernels/hyper_connection_v3.py
+mtplx/kernels/moe_sorted_gather_nax.py
 mtplx/kernels/qsa_indexer_select.py
 mtplx/kernels/qsa_prefill_direct.py
 mtplx/kernels/qsa_verify_select.py
@@ -285,6 +294,9 @@ mtplx/kernels/qwen4_m4_stage3.py
 mtplx/kernels/qwen4_qsa_m4_fused_kv_gather.py
 mtplx/memory_plan.py
 mtplx/model_catalog.py
+mtplx/models/inkling/activations.py
+mtplx/models/inkling/expert_fusion.py
+mtplx/models/inkling/fast/round.py
 mtplx/models/qwen4_exp.py
 mtplx/profiles.py
 mtplx/qwen4_fixed_verify.py
@@ -302,7 +314,12 @@ scripts/quality_fp16_parent_logitdiff_20260707.py
 tests/test_cold_tier_reconcile.py
 tests/test_death_signature_macos27.py
 tests/test_health_qwen4_install_reports.py
+tests/test_hyper_v3.py
+tests/test_inkling_expert_fusion.py
+tests/test_inkling_memory_pricing.py
 tests/test_kernel_selfcheck_qwen4_prefill.py
+tests/test_moe_sorted_gather_nax.py
+tests/test_promoted_paged_capacity_526.py
 tests/test_qsa_prefill_direct.py
 tests/test_qsa_prefill_direct_greedy.py
 tests/test_qsa_prefill_direct_numeric.py

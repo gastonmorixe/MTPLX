@@ -96,6 +96,9 @@ All notable user-facing changes to MTPLX. The format is based on
 - **M1 and M2: some Metal kernels could ask for more threads than the GPU permits.** A launch with 512 threads can fail there. The affected kernels now use at most 256 threads on M1 and M2, and the block selector that needs 512 is off there. M3 and newer do not change. This is a port of the upstream fix for #758.
 - Output with a grammar (response format or strict tool calls) could lose its grammar without a message after very long thinking, at about 53,700 characters. The limit of `llguidance` is now 2,000,000 states, not 250,000. `MTPLX_MAX_LEXER_STATES` changes it, and the log has a warning if it is reached.
 - The SSD session cache cleanup could delete the files of a session that was saved while the cleanup read the store.
+- **Inkling on M1 Macs.** The sampler used a fast `log` that is not exact enough on these GPUs, and the MXFP8 scale was not always an exact power of two. Both are correct now, so Inkling output can change. The speed of Inkling was not measured again. Qwen4 does not use this code.
+- With `MTPLX_ONE_COPY=0`, the server now waits until the memory of one cache layer is released before it copies the next one, so the peak is lower. The default (`MTPLX_ONE_COPY=1`) does not use this step.
+- On Python 3.14, an MLX header folder that cannot be read is reported. Before, it was skipped with no message.
 
 ## [2.13.3.1] - 2026-12-07 (fork: gastonmorixe/MTPLX)
 
