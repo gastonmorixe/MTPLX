@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -113,11 +114,16 @@ def stats() -> dict[str, int]:
 
 def _include_root(package: Path | None = None) -> Path | None:
     """MLX's installed kernel headers (under ``package``, default the installed
-    ``mlx`` package), or None when any of them is missing."""
+    ``mlx`` package), or None when any of them is missing.  A header that
+    cannot be looked up raises: from Python 3.14 on, ``Path.is_file()`` hides that."""
 
     root = (package if package is not None else Path(mx.__file__).resolve().parent) / "include"
     for rel in _KERNEL_HEADERS + (_PREAMBLE_HEADER,):
-        if not (root / rel).is_file():
+        try:
+            mode = (root / rel).stat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if not stat.S_ISREG(mode):
             return None
     return root
 
