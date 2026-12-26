@@ -2,7 +2,19 @@
 
 How to serve `Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16` with `mtplx serve` on an M1 or M2 Mac.
 
-Status on 2026-12-25. All speeds come from one Mac: M1 Ultra, 64 GB. "Not measured" means that a setting was read from the code only.
+Status on 2026-12-25. "Not measured" means that a setting was read from the code only.
+
+All speeds come from this Mac:
+
+| Test Mac | Value |
+|---|---|
+| Model | Mac Studio (Mac13,2) |
+| Chip | Apple M1 Ultra |
+| CPU | 20 cores: 16 performance, 4 efficiency |
+| GPU | 48 cores |
+| Memory | 64 GB |
+
+The M1 Ultra also exists with a 64-core GPU. That version was not tested.
 
 ## Quick start
 
@@ -44,7 +56,7 @@ This setup does not have the fast prefill for long prompts. For that, do the [fa
 ### Requirements
 
 - **Code.** Use the default branch of this fork. Do not use the old tag `qwen4-moe-preview-3`.
-- **Mac.** FP16 is the build for M1 and M2. It was tested only on an M1 Ultra. It was not tested on M3 or newer.
+- **Mac.** FP16 is the build for M1 and M2. It was tested only on the Mac Studio M1 Ultra above. It was not tested on M3 or newer.
 - **Memory.** The weights use 22.9 GiB. The n-gram table (11.9 GiB) stays on the SSD and is read during each reply, so keep the pack on the internal disk. The catalog offers the pack from 36 GB of RAM. Only 64 GB was tested.
 
 ### If you downloaded the pack before 2026-12-08
