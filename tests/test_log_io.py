@@ -286,3 +286,58 @@ def test_cli_parses_log_io_flag():
 
     cli_json = parser.parse_args(["serve", "--log-io", "json"])
     assert cli_json.log_io == "json"
+
+
+@pytest.mark.parametrize("parallel", [None, False])
+def test_logged_reply_is_the_sent_reply(monkeypatch, parallel):
+    import test_native_tool_turn as turn
+    from test_stream_tool_calls_not_lost import LANES, _run
+
+    cases = [
+        (turn.GOOD + turn.BASH, {}),
+        (turn.GOOD + turn.UNREAD, {}),
+        (f"Text.\n\n{turn.UNREAD}", {}),
+        (f"{turn.NO_ARGUMENTS}{turn.BASH}\nSTOP x", {"stop": ["STOP"]}),
+    ]
+    monkeypatch.setenv(log_io.LOG_IO_ENV, "json")
+    for text, options in cases:
+        if parallel is False:
+            options = {**options, "parallel_tool_calls": False}
+        for lane in LANES:
+            rows: list[dict] = []
+
+            def capture(*values, **_kwargs):
+                if str(values[0]).startswith('{"event": "mtplx_io_response"'):
+                    rows.append(json.loads(values[0]))
+                return True
+
+            with monkeypatch.context() as patch:
+                patch.setattr(server, "_safe_stdout_print", capture)
+                reply = _run(patch, text, lane, tools=turn.TOOLS, **options)
+            assert len(rows) == 1
+            logged = [
+                (c["function"]["name"], json.loads(c["function"]["arguments"]))
+                for c in rows[0]["tool_calls"] or []
+            ]
+            assert logged == reply.calls, (lane, text)
+            assert (rows[0]["content"] or "") == reply.content
+            assert rows[0]["finish_reason"] == reply.finish
+
+
+def test_secrets_in_a_url_or_a_jwt_header_are_not_printed():
+    request = _fake_request(
+        headers={
+            "referer": "http://h/x?mtplx_api_key=sk-one",
+            "cf-access-jwt-assertion": "jwt-two",
+        }
+    )
+    request.url.query = "a=1&mtplx_api_key=sk-three"
+    text = log_io.render_request(
+        request_id="x",
+        http_meta=log_io.extract_http_meta(request),
+        messages=[],
+        verbose=True,
+    )
+    assert "a=1" in text
+    for secret in ("sk-one", "jwt-two", "sk-three"):
+        assert secret not in text

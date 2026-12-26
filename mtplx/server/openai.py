@@ -48026,9 +48026,10 @@ def create_app(state: ServerState) -> FastAPI:
                 _io_log_response_from_generated(
                     response_id=response_id,
                     generated=stop_generated,
-                    finish_reason="stop",
+                    finish_reason="tool_calls" if stop_calls else "stop",
                     reasoning=stop_message.get("reasoning_content"),
                     content=stop_message.get("content"),
+                    tool_calls=stop_calls,
                 )
             return JSONResponse(
                 {

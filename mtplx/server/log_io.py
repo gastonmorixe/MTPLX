@@ -80,6 +80,13 @@ _SECRET_HEADER_PARTS = (
     "password",
     "passwd",
     "credential",
+    "jwt",
+    "assertion",
+)
+_SECRET_QUERY_RE = re.compile(
+    r"([?&][^=&#\s]*(?:key|token|secret|passw|credential|ticket|auth|sig)[^=&#\s]*=)"
+    r"[^&#\s]*",
+    re.IGNORECASE,
 )
 
 _OFF_VALUES = frozenset({"", "0", "off", "false", "no", "none"})
@@ -280,6 +287,11 @@ def _is_secret_header(name: str) -> bool:
     return any(part in low for part in _SECRET_HEADER_PARTS)
 
 
+def _redact_url(text: str) -> str:
+    """Hide the values of secret query parameters."""
+    return _SECRET_QUERY_RE.sub(r"\1<redacted>", text)
+
+
 def _auth_kind(headers: Mapping[str, str]) -> str:
     lowered = {str(k).lower(): str(v) for k, v in headers.items()}
     auth = lowered.get("authorization", "").strip()
@@ -299,7 +311,7 @@ def extract_http_meta(raw_request: Any) -> dict[str, Any]:
         return {}
     headers_obj = getattr(raw_request, "headers", None) or {}
     headers: dict[str, str] = {
-        str(k).lower(): str(v) for k, v in dict(headers_obj).items()
+        str(k).lower(): _redact_url(str(v)) for k, v in dict(headers_obj).items()
     }
     client = getattr(raw_request, "client", None)
     peer_ip = getattr(client, "host", None) if client is not None else None
@@ -343,7 +355,7 @@ def extract_http_meta(raw_request: Any) -> dict[str, Any]:
 
     return {
         "method": method,
-        "path": f"{path}?{query}" if query else path,
+        "path": _redact_url(f"{path}?{query}") if query else path,
         "client_ip": real_ip,
         "peer_ip": peer_ip,
         "peer_port": peer_port,
