@@ -191,6 +191,7 @@ from mtplx.runtime_options import (
     resolve_api_key,
 )
 from mtplx.draft_lm_head import _install_draft_lm_head
+from mtplx.engine.buffer_limits import with_mlx_limit as _with_mlx_limit
 from mtplx import request_capture
 from mtplx.mlx_process_env import (
     applied_command_buffer_mb as _applied_command_buffer_mb,
@@ -7009,6 +7010,7 @@ async def _materialize_vision_splice_observed(
         observability["vision_tower_s"] = round(float(timing.get("vision_tower_s", 0.0)), 4)
 
 
+@_with_mlx_limit
 def _materialize_vision_splice(
     state: Any,
     images: list[bytes],
@@ -42127,6 +42129,9 @@ def create_app(state: ServerState) -> FastAPI:
                     "allocator_after": _mlx_allocator_public_stats(),
                 }
         try:
+            from mtplx.engine import buffer_limits
+
+            buffer_limits.disable()
             state.runtime = None
             state.draft_lm_head = {
                 "installed": False,

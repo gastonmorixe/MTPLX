@@ -1152,12 +1152,17 @@ def load(
                 rows_set=fixed_verify_widths_for_config(config),
             )
             logger.info("[qwen4-M4-stage3] %s", qwen4_m4_stage3_report)
-        # MLX's command-buffer size rule stays in prefill and is lifted in
-        # decode (mtplx/engine/buffer_limits.py). Limits set by the operator win.
-        from .engine import buffer_limits as _buffer_limits
+        from .qwen4_family import is_qwen4_moe_config
 
-        runtime.qwen4_buffer_rule_report = _buffer_limits.enable("qwen4")
-        logger.info("[qwen4-buffer-rule] %s", runtime.qwen4_buffer_rule_report)
+        if is_qwen4_moe_config(config):
+            # Opt-in: MLX's command-buffer size rule in prefill only
+            # (mtplx/engine/buffer_limits.py). Limits set by the operator win.
+            from .engine import buffer_limits as _buffer_limits
+
+            buffer_rule = _buffer_limits.enable("qwen4_moe")
+            if buffer_rule["reason"] != "off":
+                runtime.qwen4_buffer_rule_report = buffer_rule
+                logger.info("[qwen4-buffer-rule] %s", buffer_rule)
     if whole_moe_plan is not None:
         if compiled_target_factory is None:
             from .a3b_whole_moe import A3BWholeMoeConfigError

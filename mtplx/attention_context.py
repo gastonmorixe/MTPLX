@@ -128,7 +128,7 @@ def attention_phase(phase: str | None) -> Iterator[None]:
     normalized = normalize_attention_phase(phase)
     token = _ATTENTION_PHASE.set(normalized)
     # MLX's command-buffer size rule holds in prefill and is lifted in decode.
-    # These calls change nothing until a runtime enables the rule.
+    # These calls change no limit unless the operator asked for that.
     if normalized == "prefill":
         _buffer_limits.prefill_enter()
     elif normalized in ("decode_verify", "ar_decode"):

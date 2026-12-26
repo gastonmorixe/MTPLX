@@ -63,6 +63,7 @@ from typing import Any
 
 import numpy as np
 
+from mtplx.engine.buffer_limits import restores_mlx_limit
 from mtplx.progress_heartbeat import tick as _owner_progress_tick
 from mtplx.sampling import (
     Distribution,
@@ -950,6 +951,7 @@ def _zero_untrimmable_rows(cache: list[Any], row_mask: list[bool]) -> None:
             entry.state = [[] if m else row for row, m in zip(state, row_mask)]
 
 
+@restores_mlx_limit
 def generate_greedy_batched(
     rt: Any,
     prompts: list[list[int]],
