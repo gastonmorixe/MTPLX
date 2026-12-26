@@ -232,6 +232,20 @@ The two variables `MLX_MAX_OPS_PER_BUFFER` and `MLX_MAX_MB_PER_BUFFER`, default 
 - Leave the two variables out if you use thinking off, or if memory is short.
 - Decode after a long prompt with thinking on was not measured.
 
+**Experiment: a size limit that changes with the phase.** `MTPLX_DECODE_BUFFER_RULE=dynamic` keeps the size limit of MLX during prefill and lifts it during decode. It is off by default. The same tests, on the same day:
+
+| Test | MLX default | 400 and 400 | `dynamic` |
+|---|---:|---:|---:|
+| Thinking on, 12 short prompts, 3 server starts each | 82.1 tok/s | **88.2 tok/s** | 86.4 tok/s |
+| Thinking off, the same 12 prompts, 2 server starts each | 92.4 tok/s | 90.7 tok/s | 93.1 tok/s |
+| Decode after a 135K-token prompt, thinking off, 2 requests each | **75.1 tok/s** | 70.7 tok/s | 73.3 tok/s |
+| Peak memory at 135K tokens | 30.5 GiB | 37.3 GiB | 30.5 GiB |
+
+- With thinking on, `dynamic` was 2.0% slower than 400 and 400. Its peak memory at 135K tokens was the same as with the default of MLX.
+- With thinking off, the difference between `dynamic` and the default is too small for a claim.
+- Not measured: long answers, images, other Macs. The numbers are from the first version of this change. The limit of MLX now also comes back at the end of each generation, and that was not measured again.
+- To try it, remove `MLX_MAX_MB_PER_BUFFER` and `MLX_MAX_OPS_PER_BUFFER` from the start command and set `MTPLX_DECODE_BUFFER_RULE=dynamic`. It needs the compiled module `mtplx/_engine`. Look at `buffer_rule` in `/health`: `lifted_outside_prefill` must be `true`. If it is not, `reason` says why.
+
 ### Depth 2 against depth 3 (2026-12-08)
 
 Commit `c98ce25a`, without the fast setup, 256 tokens per request, SSD session cache off. This code did not have the newer M1 and M2 decode paths, so compare the two depths and not the absolute speed.
