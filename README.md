@@ -1,4 +1,4 @@
-> **Community fork for Qwen4-35B-A3B.** This is a community fork of [youssofal/MTPLX](https://github.com/youssofal/MTPLX). Its purpose is to run Qwen4-35B-A3B (`qwen4_moe`) fast on M1 and M2 Macs. It was tested on one Mac only, an M1 Ultra with 64 GB.
+> **Community fork for Qwen4-35B-A3B.** This is a community fork of [youssofal/MTPLX](https://github.com/youssofal/MTPLX). Its purpose is to run Qwen4-35B-A3B (`qwen4_moe`) fast on M1 and M2 Macs. It was tested on one Mac only: a Mac Studio (Mac13,2), M1 Ultra, 20-core CPU (16 performance and 4 efficiency cores), 48-core GPU, 64 GB of memory.
 >
 > ```sh
 > git clone https://github.com/gastonmorixe/MTPLX.git
@@ -9,7 +9,7 @@
 > ```
 >
 > - Links: [model](https://huggingface.co/gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16) (a download of about 37 GB), [serving guide](docs/qwen4-35b-a3b-serving.md), [what this fork changes](FORK_CHANGES.md).
-> - Measured speed of this fork: 91 to 97 tok/s decode on the M1 Ultra, 2026-12-25 (6 runs, 3 server starts). Conditions: 12 coding prompts, 256 tokens each, temperature 0, thinking off, MTP depth 3. The server had [more settings](FORK_CHANGES.md#measured-speed) than the command above. Long contexts are slower.
+> - Measured speed of this fork: 91 to 97 tok/s decode on that Mac Studio M1 Ultra (48-core GPU, 64 GB), 2026-12-25 (6 runs, 3 server starts). Conditions: 12 coding prompts, 256 tokens each, temperature 0, thinking off, MTP depth 3. The server had [more settings](FORK_CHANGES.md#measured-speed) than the command above. Long contexts are slower.
 > - Upstream does not support this fork. Upstream MTPLX 3.0.0 and later has its own support for this model. The first version of this fork was offered upstream in [PR 744](https://github.com/youssofal/MTPLX/pull/744), which was closed without a merge. Report problems on the [Community tab of the model](https://huggingface.co/gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16/discussions), not to upstream.
 >
 > **The text below this box is from upstream.** Its speeds were measured by upstream on other Macs. They are not speeds of this fork. Its app, brew and `uv tool` install lines install upstream MTPLX, not this fork.

@@ -29,7 +29,7 @@ No support is promised.
 
 Run the Qwen4 open series (`model_type: qwen4_moe`, first `Qwen/Qwen4-35B-A3B`)
 on MTPLX with its native MTP head, with a focus on M1 and M2 Macs. Only one Mac
-was tested: an M1 Ultra with 64 GB.
+was tested: a Mac Studio with M1 Ultra (20-core CPU, 48-core GPU, 64 GB).
 
 ## Changes up to 2026-12-07 (version 2.13.3.1)
 
@@ -211,7 +211,8 @@ changed, and the list below names them.
 
 ## Measured speed
 
-All values are from one M1 Ultra with 64 GB and the pack
+All values are from one Mac Studio (Mac13,2) with M1 Ultra, 20-core CPU (16P + 4E),
+48-core GPU and 64 GB of memory, and the pack
 `gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16`.
 
 | Date | Test | Result |
