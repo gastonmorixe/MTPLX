@@ -81,10 +81,11 @@ inline uint4 l4_philox(uint4 c, uint2 k) {
     return c;
 }
 
-// log1p for the small arguments the exponential needs (Kahan's form).
+// log1p for the small arguments the exponential needs (Kahan's form). The log must be the precise
+// one: the fast log of an M1 is wrong near 1 (measured on an M1 Ultra: this result up to 39% off).
 inline float l4_log1p(float x) {
     float u = 1.0f + x;
-    return (u == 1.0f) ? x : metal::log(u) * (x / (u - 1.0f));
+    return (u == 1.0f) ? x : metal::precise::log(u) * (x / (u - 1.0f));
 }
 
 // expm1 by the same device (Kahan); accurate near zero.
@@ -93,7 +94,7 @@ inline float l4_expm1(float x) {
     if (u == 1.0f) return x;
     float um1 = u - 1.0f;
     if (um1 == -1.0f) return -1.0f;
-    return um1 * x / metal::log(u);
+    return um1 * x / metal::precise::log(u);
 }
 
 // E = -log(W), W = (hi * 2^32 + lo + 0.5) / 2^64 uniform on (0, 1): an Exp(1) sample,

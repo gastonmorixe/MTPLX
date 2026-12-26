@@ -358,6 +358,9 @@ def test_tiny_qwen4_moe_five_kernels_e2e_parity(monkeypatch, dtype):
 
     monkeypatch.setattr(qwen4_exp, "ArraysCache", cache_module.ArraysCache)
     _flags_off(monkeypatch)
+    # On by default on an M1 or M2, where they take the reads this test counts.
+    monkeypatch.setenv("MTPLX_R09_HC", "0")
+    monkeypatch.setenv("MTPLX_R10_VERIFY", "0")
 
     mx.random.seed(7)
     model = TextModel(_qwen4_moe_tiny_args())

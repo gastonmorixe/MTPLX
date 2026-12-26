@@ -237,7 +237,7 @@ def test_quantiser_matches_the_stock_input_rounding_line_for_line():
         "float s6 = inkling_e4m3(top * (encoder / 6.0f));".replace("inkling_", ""),
         "float ae = abs(a * outer - x), be = abs(b * outer - x);",
         "return simd_shuffle(be, first) < simd_shuffle(ae, first) ? b : a;".replace("return ", ""),
-        "float scale = top > 0 ? exp2(ceil(log2(top / 448.0f))) : 1.0f;",
+        "float scale = top > 0 ? ldexp(1.0f, int(ceil(log2(top / 448.0f)))) : 1.0f;",
     ):
         assert line.replace("inkling_", "") in stock.replace("inkling_", ""), line
         assert line.replace("inkling_", "") in ef.HEADER.replace("fused_", ""), line
