@@ -165,6 +165,9 @@ Commit `cbfae9b4`.
 - Servers hold a lock on the cache folder. `mtplx gc --apply` refuses to run
   while a server uses that folder, on any port. `--force` overrides this.
 - `/health` shows `live_file_bytes` and `shared_live_file_bytes`.
+- The size count is exact after an eviction, also when sessions share data. A
+  delete checks the manifest under its write lock, so two servers on one folder
+  do not delete data of a saved session.
 
 ### Memory guard
 

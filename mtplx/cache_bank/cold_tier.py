@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from array import array
+import errno
 import hashlib
 from collections import Counter, OrderedDict, deque
 import json
@@ -14,9 +15,12 @@ import sqlite3
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
+
+import numpy as np
 
 from mtplx.cache_state import CacheSnapshot
 from mtplx.checkpoint_anchors import system_prompt_checkpoint_enabled
@@ -44,7 +48,10 @@ from .reconcile import (
     manifest_blob_hashes as _manifest_blob_hashes_of,
     manifest_blob_hashes_strict as _manifest_blob_hashes_strict_of,
     manifest_entry_dirs as _manifest_entry_dirs_of,
+    manifest_frozen,
     prune_empty_parents as _prune_empty_parents_of,
+    read_entry_blob_hashes,
+    read_entry_blob_hashes,
     reconcile_store,
     STORE_LOCK_FILENAME,
 )
@@ -112,10 +119,34 @@ DISK_USAGE_SCAN_DUTY_DIVISOR = 20
 DISK_USAGE_SCAN_YIELD_EVERY_FILES = 4096
 # With an age limit set, how often the writer thread looks for expired entries.
 AGE_EXPIRY_INTERVAL_S = 600.0
+# Bound on the index of the blobs each entry names: 8 bytes per blob, about
+# 0.3 MB for an entry of 40,000 blobs.
+_BLOB_KEYS_MAX_BYTES = 64 * 1024**2
 # An encode unit (one eval plus one host copy of at most 32 MiB) that takes
 # this long is reported: it is the bound on how long a request waits.
 ENCODE_SLOW_UNIT_S = 1.0
 _COMMITTED_CACHE_POLICIES = frozenset({"committed", "last_window"})
+
+
+def _blob_keys_of(digests: Iterable[str]) -> np.ndarray:
+    """The first 8 bytes of each digest, in the order given.
+
+    Enough to ask "does a live entry name this blob?": two blobs that share
+    them would only keep one that could have gone. ``ValueError`` for a name
+    that is not hexadecimal.
+    """
+    text = "".join(digest[:16].ljust(16, "0") for digest in digests)
+    return np.frombuffer(bytes.fromhex(text), dtype=">u8").astype(np.uint64)
+
+
+def _named_by(keys: np.ndarray, entries: Iterable[np.ndarray]) -> np.ndarray:
+    """Which of ``keys`` any entry names; each entry's keys are sorted."""
+    named = np.zeros(len(keys), dtype=bool)
+    for known in entries:
+        if len(known):
+            at = np.minimum(np.searchsorted(known, keys), len(known) - 1)
+            named |= known[at] == keys
+    return named
 
 
 def _deferred_encode_enabled() -> bool:
@@ -516,6 +547,32 @@ class SessionBankColdTier:
         self._disk_usage_lock = threading.Lock()
         self._disk_usage_cache: dict[str, int | float] | None = None
         self._disk_usage_scan_running = False
+        # Change since that snapshot in the bytes no manifest row books,
+        # guarded by _disk_usage_lock. Retiring a row leaves its blobs on
+        # disk unbooked until they are deleted, which may be never when a
+        # newer entry shares them.
+        self._unbooked_change_bytes = 0
+        # Blobs a running pass has retired the last reference to and will
+        # delete, with their sizes, and the sum. On disk, but every pass must
+        # treat the room as made, or live entries pay for it again. A digest
+        # leaves when it is deleted, when a write claims it, or when its pass
+        # ends without deleting it. Guarded by _disk_usage_lock.
+        self._pending_free: dict[str, int] = {}
+        self._pending_free_bytes = 0
+        # Bytes this tier ever added and removed, and the number of times the
+        # directory was archived: what a census needs to know about the
+        # changes that happened while it walked. Same lock.
+        self._added_bytes_total = 0
+        self._removed_bytes_total = 0
+        # Of the removed bytes, those a cleanup deleted before the pass that
+        # was waiting to; that cleanup's census must not subtract them again.
+        self._found_gone_bytes_total = 0
+        self._store_epoch = 0
+        # entry_id -> (payload.json identity, sorted blob keys). Reading a
+        # payload is 0.1 s for 40,000 blobs, and every eviction needs them all.
+        self._blob_keys: dict[str, tuple[tuple[int, int, int], np.ndarray]] = {}
+        self._blob_keys_bytes = 0
+        self._blob_keys_lock = threading.Lock()
         # Bumped by every store mutation (write commit, eviction, archive,
         # orphan cleanup). A snapshot records the generation it was taken
         # at; a snapshot whose generation still matches is exact no matter
@@ -961,6 +1018,7 @@ class SessionBankColdTier:
                 self._inflight_entry_dirs[rel] += 1
             for digest in digests or ():
                 self._inflight_blob_hashes[digest] += 1
+            self._pop_pending(digests or ())
 
     def _release_inflight(
         self, *, entry_dirs: tuple[str, ...] = (), digests: set[str] | None = None
@@ -1098,11 +1156,17 @@ class SessionBankColdTier:
             "tensor_names": sorted(tensor_blobs),
             "tensor_blobs": tensor_blobs,
         }
+        payload_text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        # Booked as the staged path books it, payload.json included. A copy
+        # that shares every blob would otherwise book 0, which reads as "not
+        # recorded" and prices the entry at its whole logical size.
+        metadata["physical_nbytes"] += len(payload_text.encode("utf-8"))
         outcome = self._install_entry(
             entry_id=entry_id,
             entry_hash_prefix=entry_hash_prefix,
             final_dir=final_dir,
-            payload_text=json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            payload_text=payload_text,
+            digests=claimed_digests,
             metadata=metadata,
             prefix_len=len(token_ids),
         )
@@ -1712,6 +1776,7 @@ class SessionBankColdTier:
             stats["newest_created_at_s"] = row[8]
             stats["never_restored_entries"] = int(row[9])
             usage = self._managed_disk_usage()
+            unbooked_change = int(usage.pop("unbooked_change_bytes", 0))
             managed_file_bytes = int(usage.get("managed_file_bytes", 0))
             managed_disk_bytes = int(usage.get("managed_disk_bytes", 0))
             database_file_bytes = int(usage.get("database_file_bytes", 0))
@@ -1731,23 +1796,29 @@ class SessionBankColdTier:
             )
             stats["untracked_file_bytes"] = max(
                 0,
-                managed_file_bytes - database_file_bytes - manifest_bytes_at_scan,
+                managed_file_bytes
+                - database_file_bytes
+                - manifest_bytes_at_scan
+                + unbooked_change,
             )
             stats["untracked_disk_bytes"] = max(
                 0,
-                managed_disk_bytes - database_disk_bytes - manifest_bytes_at_scan,
+                managed_disk_bytes
+                - database_disk_bytes
+                - manifest_bytes_at_scan
+                + unbooked_change,
             )
-            # What live entries hold, and the part of it no row books because
-            # the entry that wrote it is gone: in use, so not garbage.
-            stats["live_file_bytes"] = max(
-                0,
-                managed_file_bytes
-                - database_file_bytes
-                - int(usage.get("orphan_file_bytes", 0) or 0),
+            # untracked_* in its two parts: the orphans a cleanup can free
+            # (orphan_*), and blobs live entries name but no row books, since
+            # the entry that wrote them is gone. live_file_bytes is all that
+            # live entries hold, booked or not.
+            store_bytes = max(0, int(row[2]) + self._untracked_bytes_estimate())
+            orphan_file_bytes = int(usage.get("orphan_file_bytes", 0) or 0)
+            live_file_bytes = max(
+                0, store_bytes - orphan_file_bytes - self._pending_free_bytes
             )
-            stats["shared_live_file_bytes"] = max(
-                0, stats["live_file_bytes"] - manifest_bytes_at_scan
-            )
+            stats["live_file_bytes"] = live_file_bytes
+            stats["shared_live_file_bytes"] = max(0, live_file_bytes - int(row[2]))
             stats["orphan_cleanup_running"] = self._orphan_cleanup_is_running()
             # The disk as the next write will see it, live on every read (a
             # statvfs; the manifest figures are the cached aggregate above):
@@ -1760,7 +1831,7 @@ class SessionBankColdTier:
             budget = disk_budget(
                 configured_max_bytes=self.max_bytes,
                 free_bytes=self._free_disk_bytes(),
-                store_bytes=int(row[2]) + self._untracked_bytes_estimate(),
+                store_bytes=store_bytes,
                 largest_session_bytes=int(row[4]),
                 reserved_bytes=reserved,
                 floor_bytes=LOW_DISK_FLOOR_BYTES,
@@ -1854,6 +1925,7 @@ class SessionBankColdTier:
                     candidate = source.with_name(f"{source.name}-archive-{timestamp}-{suffix}")
                 source.rename(candidate)
                 archive_path = candidate
+                self._forget_store()
             self._ensure_store()
             if self.enabled:
                 self._hold_store_lock()
@@ -1865,6 +1937,19 @@ class SessionBankColdTier:
             "archive_path": str(archive_path),
             "active_dir": str(self.base_dir),
         }
+
+    def _forget_store(self) -> None:
+        """Drop what is known about a store directory that was moved away."""
+        with self._disk_usage_lock:
+            self._disk_usage_cache = None
+            self._unbooked_change_bytes = 0
+            self._pending_free.clear()
+            self._pending_free_bytes = 0
+            self._store_epoch += 1
+        with self._blob_keys_lock:
+            self._blob_keys.clear()
+            self._blob_keys_bytes = 0
+        self._invalidate_disk_usage_cache()
 
     def close(self) -> None:
         self._stop.set()
@@ -2312,6 +2397,7 @@ class SessionBankColdTier:
                 entry_hash_prefix=entry_hash_prefix,
                 final_dir=final_dir,
                 payload_text=payload_text,
+                digests={str(blob["sha256"]) for blob in tensor_blobs.values()},
                 metadata=metadata,
                 prefix_len=prefix_len,
             )
@@ -2391,17 +2477,23 @@ class SessionBankColdTier:
         path = self._blob_path(digest)
         if path.exists():
             return False
-        path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = path.with_name(f".{path.name}.tmp-{time.time_ns()}")
         try:
-            try:
-                write_file(temp_path, raw)
-            except FileNotFoundError:
-                # An orphan cleanup pruned the now-empty prefix directory
-                # between the mkdir above and this write; the directory is
-                # ours to remake.
-                path.parent.mkdir(parents=True, exist_ok=True)
-                write_file(temp_path, raw)
+            for attempt in range(5):
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    write_file(temp_path, raw)
+                    break
+                except OSError as exc:
+                    # A delete pruned the now-empty prefix directory between
+                    # the mkdir and the write; it is ours to remake. macOS
+                    # says EINVAL while the directory is being removed.
+                    pruned = isinstance(exc, FileNotFoundError) or exc.errno in (
+                        errno.EINVAL,
+                        errno.EEXIST,
+                    )
+                    if not pruned or attempt == 4:
+                        raise
             try:
                 temp_path.rename(path)
             except FileExistsError:
@@ -2433,6 +2525,9 @@ class SessionBankColdTier:
         turn; owner-thread spills instead raise ColdEncodeInterrupted.
         Re-reading every surviving payload for every victim made a 66-entry
         eviction run for 89 seconds alongside the next two app replies.
+        So the blobs each entry names are indexed (_entry_blob_keys), and a
+        victim makes only the room of the blobs whose last reference it held.
+        What another pass is about to delete counts as room already made.
         ``protect`` names entries that must survive this pass (the entry a
         write has just installed).
         """
@@ -2450,7 +2545,24 @@ class SessionBankColdTier:
                     "FROM entries ORDER BY last_access_s ASC"
                 ).fetchall()
             )
+        memo: dict[str, tuple[tuple[int, int, int], np.ndarray]] = {}
+        _, unreadable = self._live_blob_keys(memo, on_yield=yield_work)
+        if unreadable:
+            # Nothing can be deleted while one of these rows is live, so no
+            # victim makes room. Rows that can never be restored go, and the
+            # cleanup then frees what only they could have named.
+            if self._retire_unreadable_entries(unreadable):
+                self._start_orphan_cleanup()
+            else:
+                logger.warning(
+                    "SessionBank SSD eviction removed nothing: the payload.json "
+                    "of %s is unreadable",
+                    unreadable[0]["entry_dir"],
+                )
+            return False
         garbage: set[str] = set()
+        pending: set[str] = set()
+        deleted = False
         try:
             for row in rows:
                 yield_work()
@@ -2465,13 +2577,17 @@ class SessionBankColdTier:
                         continue
                     if not self._entry_in_manifest(str(row["entry_id"])):
                         continue
-                    garbage.update(self._retire_entry_row(row))
-                    current -= int(row["physical_nbytes"] or row["nbytes"] or 0)
+                    # Another pass may have made the room since the last look.
+                    if self._current_bytes_for_cap(required) + required <= cap:
+                        break
+                    self._retire_for_deletion(row, memo, garbage, pending)
                     self._inc("entries_evicted")
+                    current = self._current_bytes_for_cap(required)
                 if current + required <= cap:
                     break
-            self._delete_unreferenced_blobs(garbage, on_yield=yield_work)
-            garbage.clear()
+            deleted = self._delete_unreferenced_blobs(
+                garbage, on_yield=yield_work, memo=memo
+            )
             with self._base_lock:
                 # A spill can commit while the writer yields. Admission must
                 # include that new entry, not the pre-pause byte count.
@@ -2480,11 +2596,161 @@ class SessionBankColdTier:
                     and self._current_bytes_for_cap(required) + required <= cap
                 )
         finally:
-            if garbage:
+            if garbage and not deleted:
                 # An interrupted owner-thread spill is retried by its
                 # scheduler. Retired blobs are also recoverable by the
                 # existing foreground-aware orphan worker after a stop.
+                self._abandon_pending(pending)
                 self._start_orphan_cleanup()
+
+    def _retire_for_deletion(
+        self,
+        row: sqlite3.Row,
+        memo: dict[str, tuple[tuple[int, int, int], np.ndarray]],
+        garbage: set[str],
+        pending: set[str],
+    ) -> bool:
+        """Retire a victim under _base_lock: its blobs join ``garbage``, and
+        those no live entry or write in flight names any more ``pending``.
+        False when a live payload cannot be read, so that nothing is known."""
+        digests = sorted(self._retire_entry_row(row))
+        memo.pop(str(row["entry_id"]), None)
+        garbage.update(digests)
+        live, unreadable = self._live_blob_keys(memo)
+        if unreadable:
+            return False
+        named = _named_by(_blob_keys_of(digests), live.values())
+        sizes = {
+            digest: self._blob_bytes(digest)
+            for digest, kept in zip(digests, named.tolist())
+            if not kept and digest not in self._inflight_blob_hashes
+        }
+        with self._disk_usage_lock:
+            for digest, nbytes in sizes.items():
+                if digest not in self._pending_free:
+                    self._pending_free[digest] = nbytes
+                    self._pending_free_bytes += nbytes
+                    pending.add(digest)
+        return True
+
+    def _pop_pending(self, digests: Iterable[str]) -> list[int]:
+        """Take digests out of the pending ledger; the sizes that were in it."""
+        with self._disk_usage_lock:
+            if not self._pending_free:
+                return []
+            sizes = [
+                self._pending_free.pop(digest)
+                for digest in digests
+                if digest in self._pending_free
+            ]
+            self._pending_free_bytes -= sum(sizes)
+        return sizes
+
+    def _abandon_pending(self, digests: set[str]) -> None:
+        """A pass ended before it deleted these: they are orphans now."""
+        self._note_orphans(self._pop_pending(digests))
+
+    def _remember_blob_keys(
+        self, entry_id: str, entry_dir: Path, keys: np.ndarray
+    ) -> tuple[tuple[int, int, int], np.ndarray]:
+        stat = (entry_dir / "payload.json").stat()
+        known = ((stat.st_ino, stat.st_mtime_ns, stat.st_size), keys)
+        self._forget_blob_keys(entry_id)
+        with self._blob_keys_lock:
+            # A full index keeps its residents, as _row_token_ids does.
+            if self._blob_keys_bytes + keys.nbytes <= _BLOB_KEYS_MAX_BYTES:
+                self._blob_keys[entry_id] = known
+                self._blob_keys_bytes += keys.nbytes
+        return known
+
+    def _forget_blob_keys(self, entry_id: str) -> None:
+        with self._blob_keys_lock:
+            old = self._blob_keys.pop(entry_id, None)
+            if old is not None:
+                self._blob_keys_bytes -= old[1].nbytes
+
+    def _entry_blob_keys(
+        self,
+        row: sqlite3.Row,
+        memo: dict[str, tuple[tuple[int, int, int], np.ndarray]],
+    ) -> np.ndarray:
+        """The sorted keys of the blobs an entry names, read once per payload.
+
+        ``memo`` holds one pass's own, so that a store too large for the index
+        still reads each payload once per pass. Raises as
+        ``read_entry_blob_hashes`` does.
+        """
+        entry_id = str(row["entry_id"])
+        entry_dir = self.base_dir / str(row["entry_dir"])
+        stat = (entry_dir / "payload.json").stat()
+        identity = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        known = memo.get(entry_id) or self._blob_keys.get(entry_id)
+        if known is None or known[0] != identity:
+            known = self._remember_blob_keys(
+                entry_id,
+                entry_dir,
+                np.sort(_blob_keys_of(read_entry_blob_hashes(entry_dir))),
+            )
+        memo[entry_id] = known
+        return known[1]
+
+    def _live_blob_keys(
+        self,
+        memo: dict[str, tuple[tuple[int, int, int], np.ndarray]],
+        *,
+        on_yield: Callable[[], None] | None = None,
+    ) -> tuple[dict[str, np.ndarray], list[sqlite3.Row]]:
+        """Blob keys by live entry, and the live rows whose payload cannot be
+        read. With any of the latter it is unknown which blobs are in use, and
+        nothing may be deleted. A stop counts the rest as unreadable."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT entry_id, entry_dir, physical_nbytes, nbytes FROM entries"
+            ).fetchall()
+        keys: dict[str, np.ndarray] = {}
+        unreadable: list[sqlite3.Row] = []
+        for row in rows:
+            if on_yield is not None:
+                on_yield()
+                if self._stop.is_set():
+                    unreadable.append(row)
+                    continue
+            try:
+                keys[str(row["entry_id"])] = self._entry_blob_keys(row, memo)
+            except (OSError, ValueError):
+                # Unless it was only retired since the manifest was read.
+                if self._entry_in_manifest(str(row["entry_id"])):
+                    unreadable.append(row)
+        return keys, unreadable
+
+    def _retire_unreadable_entries(self, rows: list[sqlite3.Row]) -> int:
+        """Retire the rows no restore can ever use: payload.json is gone or
+        does not hold a payload. A file that only fails to open now stays."""
+        retired = 0
+        for row in rows:
+            with self._base_lock:
+                if (
+                    self._stop.is_set()
+                    or str(row["entry_dir"]) in self._inflight_entry_dirs
+                    or not self._entry_in_manifest(str(row["entry_id"]))
+                ):
+                    continue
+                try:
+                    self._entry_blob_keys(row, {})
+                    continue
+                except (FileNotFoundError, ValueError) as exc:
+                    reason = f"{type(exc).__name__}: {exc}"
+                except OSError:
+                    continue
+                self._retire_entry_row(row)
+            retired += 1
+            self._inc("corrupt_entries")
+            logger.warning(
+                "SessionBank SSD removed entry_id=%s, its payload is unreadable: %s",
+                row["entry_id"],
+                reason,
+            )
+        return retired
 
     def _run_expiry_pass(self) -> bool:
         """One age-limit pass; no failure may end the thread that runs it.
@@ -2524,23 +2790,33 @@ class SessionBankColdTier:
                 unreadable,
             )
             return True
+        memo: dict[str, tuple[tuple[int, int, int], np.ndarray]] = {}
         garbage: set[str] = set()
-        for row in rows:
-            self._pause_for_foreground()
-            if self._stop.is_set():
-                return not garbage
-            with self._base_lock:
-                if str(row["entry_dir"]) in self._inflight_entry_dirs:
-                    continue
-                with self._connect() as conn:
-                    # Read again: a restore may have used it since the listing.
-                    if not conn.execute(
-                        f"SELECT 1 {expired} AND entry_id = ?", (cutoff, row["entry_id"])
-                    ).fetchone():
+        pending: set[str] = set()
+        deleted = False
+        try:
+            for row in rows:
+                self._pause_for_foreground()
+                if self._stop.is_set():
+                    return not garbage
+                with self._base_lock:
+                    if str(row["entry_dir"]) in self._inflight_entry_dirs:
                         continue
-                garbage.update(self._retire_entry_row(row))
-                self._inc("entries_expired")
-        return self._delete_unreferenced_blobs(garbage, strict=True)
+                    with self._connect() as conn:
+                        # Read again: a restore may have used it since the listing.
+                        if not conn.execute(
+                            f"SELECT 1 {expired} AND entry_id = ?", (cutoff, row["entry_id"])
+                        ).fetchone():
+                            continue
+                    readable = self._retire_for_deletion(row, memo, garbage, pending)
+                    self._inc("entries_expired")
+                if not readable:
+                    return False
+            deleted = self._delete_unreferenced_blobs(garbage, memo=memo)
+            return deleted
+        finally:
+            if not deleted:
+                self._abandon_pending(pending)
 
     def _free_disk_bytes(self) -> int | None:
         try:
@@ -2667,6 +2943,7 @@ class SessionBankColdTier:
         entry_hash_prefix: str,
         final_dir: Path,
         payload_text: str,
+        digests: set[str],
         metadata: dict[str, Any],
         prefix_len: int,
     ) -> str:
@@ -2697,6 +2974,11 @@ class SessionBankColdTier:
                 renamed = True
                 metadata["entry_dir"] = str(final_dir.relative_to(self.base_dir))
                 self._insert_manifest(metadata)
+                # Past the commit point: without this the payload is read later.
+                with suppress(OSError):
+                    self._remember_blob_keys(
+                        entry_id, final_dir, np.sort(_blob_keys_of(digests))
+                    )
             except (OSError, sqlite3.Error) as exc:
                 try:
                     if renamed:
@@ -2719,6 +3001,30 @@ class SessionBankColdTier:
                 return _INSTALL_FAILED
             finally:
                 self._invalidate_disk_usage_cache()
+        # Another process does not see this write's claims and may have deleted
+        # a file it needs. From the row on it cannot, so one look is enough.
+        blobs = f"{self.base_dir}/blobs"
+        missing = sum(
+            not os.path.exists(path)
+            for path in (
+                f"{final_dir}/payload.json",
+                *(f"{blobs}/{digest[:2]}/{digest}.bin" for digest in digests),
+            )
+        )
+        if missing:
+            with self._base_lock:
+                with self._connect() as conn:
+                    rows = conn.execute(
+                        "SELECT * FROM entries WHERE entry_id = ?", (entry_id,)
+                    ).fetchall()
+                for row in rows:
+                    self._retire_entry_row(row)
+            self._record_write_failure(
+                entry_id,
+                prefix_len,
+                FileNotFoundError(f"{missing} files were deleted by another process"),
+            )
+            return _INSTALL_FAILED
         return _INSTALL_INSTALLED
 
     def _settle_to_cap(
@@ -2787,29 +3093,63 @@ class SessionBankColdTier:
         query. Everything else on disk (orphans, blobs that outlived the entry
         whose physical bytes they were booked under, crash leftovers) comes
         from the last reconciliation snapshot as a delta over the manifest
-        bytes that snapshot saw; the delta survives evictions unchanged, so a
-        snapshot of any age is a sound estimate here. The gate never walks the
+        bytes that snapshot saw; retiring an entry and deleting its blobs
+        correct the delta as they go, so a snapshot of any age is a sound
+        estimate here. The gate never walks the
         store (41.7 s per write on an 816k-file bank, the pathology the
         snapshot exists to avoid): reclaimable orphans are taken by
         :meth:`_reclaim_orphans_if_over_cap` before the gate runs, and the
-        bytes a pass still running will free are not charged to this write.
+        bytes a pass still running will free are not charged to this write,
+        nor are the blobs another eviction or expiry is about to delete.
         """
         manifest_bytes = self._current_bytes()
-        untracked_bytes = self._untracked_bytes_estimate()
-        if untracked_bytes > 0 and self._orphan_cleanup_is_running():
-            untracked_bytes = max(0, untracked_bytes - self._reclaimable_bytes_estimate())
-        return manifest_bytes + untracked_bytes
+        untracked_bytes = self._untracked_bytes_estimate() - self._pending_free_bytes
+        if self._orphan_cleanup_is_running():
+            untracked_bytes -= self._reclaimable_bytes_estimate()
+        return max(0, manifest_bytes + untracked_bytes)
 
     def _untracked_bytes_estimate(self) -> int:
-        """Managed bytes the manifest does not account for (orphans included)."""
+        """Managed bytes the manifest does not account for (orphans included).
+
+        Negative when the rows book more than the disk holds, as old
+        manifests can: the sum with the manifest bytes is the figure that
+        matters, and it is right either way.
+        """
         with self._disk_usage_lock:
             cached = self._disk_usage_cache
+            change = self._unbooked_change_bytes
             if cached is None:
-                return 0
+                return change
             managed_file_bytes = int(cached.get("managed_file_bytes", 0) or 0)
             database_file_bytes = int(cached.get("database_file_bytes", 0) or 0)
             manifest_at_scan = int(cached.get("manifest_physical_bytes_at_scan", 0) or 0)
-        return max(0, managed_file_bytes - database_file_bytes - manifest_at_scan)
+        return managed_file_bytes - database_file_bytes - manifest_at_scan + change
+
+    def _note_unbooked(self, nbytes: int) -> None:
+        """Bytes that lost the row that booked them, or (negative) that left
+        the disk without one."""
+        with self._disk_usage_lock:
+            self._unbooked_change_bytes += int(nbytes)
+            self._removed_bytes_total += max(0, -int(nbytes))
+
+    def _note_orphans(self, sizes: list[int]) -> None:
+        """Count blobs a stopped eviction left behind as reclaimable."""
+        with self._disk_usage_lock:
+            cached = self._disk_usage_cache
+            if cached is None:
+                return
+            for key, amount in (
+                ("orphan_file_bytes", sum(sizes)),
+                ("orphan_disk_bytes", sum(sizes)),
+                ("orphan_file_count", sum(1 for size in sizes if size)),
+            ):
+                cached[key] = int(cached.get(key, 0) or 0) + amount
+
+    def _blob_bytes(self, digest: str) -> int:
+        try:
+            return int(self._blob_path(digest).stat().st_size)
+        except OSError:
+            return 0
 
     def _reclaimable_bytes_estimate(self) -> int:
         """Bytes the last walk classified as garbage a cleanup would delete."""
@@ -2869,10 +3209,20 @@ class SessionBankColdTier:
         blob_hashes = self._entry_blob_hashes(entry_dir)
         with self._connect() as conn:
             conn.execute("DELETE FROM entries WHERE entry_id = ?", (entry_id,))
+        # What the row booked is on disk until it is deleted, here and in
+        # _delete_unreferenced_blobs.
+        self._note_unbooked(int(row["physical_nbytes"] or row["nbytes"] or 0))
         self._forget_row_tokens(entry_id)
+        self._forget_blob_keys(entry_id)
         try:
             if entry_dir.exists():
+                record_bytes = sum(
+                    path.stat().st_size for path in entry_dir.rglob("*") if path.is_file()
+                )
                 shutil.rmtree(entry_dir)
+                self._note_unbooked(-record_bytes)
+        except FileNotFoundError:
+            pass  # A cleanup of another process took the directory first.
         finally:
             self._invalidate_disk_usage_cache()
         return blob_hashes
@@ -2885,6 +3235,7 @@ class SessionBankColdTier:
         with self._connect() as conn:
             conn.execute("DELETE FROM entries WHERE entry_id = ?", (entry_id,))
         self._forget_row_tokens(entry_id)
+        self._forget_blob_keys(entry_id)
         self._invalidate_disk_usage_cache()
 
     def _entry_in_manifest(self, entry_id: str) -> bool:
@@ -2908,11 +3259,8 @@ class SessionBankColdTier:
         self._invalidate_disk_usage_cache()
 
     def _entry_blob_hashes(self, entry_dir: Path) -> set[str]:
-        try:
-            return _entry_blob_hashes_of(entry_dir)
-        except (AttributeError, OSError):
-            # Not an object, or no access: the entry must still be retirable.
-            return set()
+        # Empty when unreadable: the entry must still be retirable.
+        return _entry_blob_hashes_of(entry_dir)
 
     def _manifest_blob_hashes(self) -> set[str]:
         return _manifest_blob_hashes_of(self.base_dir)
@@ -2922,50 +3270,52 @@ class SessionBankColdTier:
         candidate_hashes: set[str],
         *,
         on_yield: Callable[[], None] | None = None,
-        strict: bool = False,
+        memo: dict[str, tuple[tuple[int, int, int], np.ndarray]] | None = None,
     ) -> bool:
-        """Delete the candidates no live entry names. With ``strict``, a live
-        payload that cannot be read stops the delete. False when it stopped."""
+        """Delete the candidates nothing names; False when it stopped early,
+        as it does while a live payload cannot be read."""
         if not candidate_hashes:
             return True
         yield_work = on_yield or self._pause_for_foreground
         candidates = sorted(candidate_hashes)
+        memo = {} if memo is None else memo
         generation = -1
-        still_referenced: set[str] = set()
-        index = 0
-        while index < len(candidates):
+        for index in range(0, len(candidates), 64):
             yield_work()
-            if self._stop.is_set():
-                return False
             observed = self._generation_now()
             if generation != observed:
-                # Scan without the store lock, yielding between payloads.
-                # Validate its generation under the lock before deleting.
-                if strict:
-                    still_referenced, unreadable = _manifest_blob_hashes_strict_of(
-                        self.base_dir, on_yield=yield_work
-                    )
-                    if unreadable is not None:
-                        logger.warning(
-                            "SessionBank SSD blob delete stopped: the payload.json "
-                            "of %s is unreadable",
-                            unreadable,
-                        )
-                        return False
-                else:
-                    still_referenced = _manifest_blob_hashes_of(
-                        self.base_dir, on_yield=yield_work
-                    )
+                # Read the payloads not indexed yet without the store lock,
+                # yielding between them. Below, each one costs a stat.
+                self._live_blob_keys(memo, on_yield=yield_work)
                 generation = observed
-            with self._base_lock:
-                if generation != self._generation_now():
-                    continue
-                for digest in candidates[index : index + 64]:
-                    if digest in still_referenced or digest in self._inflight_blob_hashes:
+            if self._stop.is_set():
+                return False
+            batch = candidates[index : index + 64]
+            with self._base_lock, manifest_frozen(self.base_dir):
+                live, unreadable = self._live_blob_keys(memo)
+                if unreadable:
+                    logger.warning(
+                        "SessionBank SSD blob delete stopped, %d blobs kept: the "
+                        "payload.json of %s is unreadable",
+                        len(candidates) - index,
+                        unreadable[0]["entry_dir"],
+                    )
+                    return False
+                named = _named_by(_blob_keys_of(batch), live.values()).tolist()
+                for digest, kept in zip(batch, named):
+                    was_pending = self._pop_pending((digest,))
+                    if kept or digest in self._inflight_blob_hashes:
                         continue
                     path = self._blob_path(digest)
                     try:
-                        path.unlink(missing_ok=True)
+                        nbytes = path.stat().st_size
+                        path.unlink()
+                        self._note_unbooked(-nbytes)
+                    except FileNotFoundError:
+                        # A cleanup took it, and its census is still to come.
+                        self._note_unbooked(-sum(was_pending))
+                        with self._disk_usage_lock:
+                            self._found_gone_bytes_total += sum(was_pending)
                     except OSError as exc:
                         logger.warning(
                             "SessionBank SSD blob cleanup failed digest=%s: %s: %s",
@@ -2973,7 +3323,6 @@ class SessionBankColdTier:
                         )
                         continue
                     self._prune_empty_parents(path.parent, stop_at=self.base_dir / "blobs")
-                index += 64
         self._invalidate_disk_usage_cache()
         return True
 
@@ -3113,7 +3462,11 @@ class SessionBankColdTier:
         The pass's own deletions do not bump the store generation (nothing
         the manifest names changed), so its post-pass totals install as the
         exact snapshot unless a concurrent commit tore the walk.
+
+        The blob index is filled first: off the owner thread, for its first
+        eviction.
         """
+        self._live_blob_keys({}, on_yield=self._pause_for_foreground)
         usage = self._walk_and_install(
             lambda: self._usage_from_report(self._reconcile_walk(dry_run=False))
         )
@@ -3610,6 +3963,7 @@ class SessionBankColdTier:
                 f"{source.name}-legacy-v1-archive-{timestamp}-{suffix}"
             )
         source.rename(candidate)
+        self._forget_store()
         with self._stats_lock:
             self._stats["last_archive_path"] = str(candidate)
             self._stats["last_miss_reason"] = "legacy_ssd_cache_archived"
@@ -3668,6 +4022,7 @@ class SessionBankColdTier:
                 self._start_disk_usage_scan_locked()
             view["disk_usage_scan_pending"] = bool(self._disk_usage_scan_running)
             view["disk_usage_stale"] = bool(cached.get("disk_usage_stale")) or changed
+            view["unbooked_change_bytes"] = self._unbooked_change_bytes
             return view
 
     def _rescan_interval_elapsed_locked(self, cached: dict[str, int | float], now: float) -> bool:
@@ -3757,29 +4112,76 @@ class SessionBankColdTier:
         # generation it started at, and a snapshot taken across a mutation is
         # installed as an estimate (stale=True) rather than as truth — stats
         # will not trigger orphan cleanup from it, and the next due rescan
-        # replaces it. The manifest total is captured before and after; the
-        # larger of the two is paired with the physical bytes so an entry
-        # committed mid-walk can never masquerade as orphan bytes.
+        # replaces it.
         with self._disk_usage_lock:
             generation = self._store_generation
+            epoch = self._store_epoch
+            added = self._added_bytes_total
+            removed = self._removed_bytes_total
+            found_gone = self._found_gone_bytes_total
         manifest_before = self._current_bytes()
         usage = walk()
         if self._stop.is_set() or bool(usage.get("disk_usage_interrupted")):
             # Interrupted by close(): a partial walk is not a snapshot.
             usage["disk_usage_stale"] = True
             return usage
-        manifest_after = self._current_bytes()
-        with self._disk_usage_lock:
-            torn = self._store_generation != generation
-            usage["manifest_physical_bytes_at_scan"] = max(manifest_before, manifest_after)
-            usage["disk_usage_generation"] = int(generation)
-            usage["disk_usage_stale"] = bool(torn)
-            self._disk_usage_cache = {
-                key: value
-                for key, value in usage.items()
-                if key in self._SNAPSHOT_KEYS
-                or key in ("manifest_physical_bytes_at_scan", "disk_usage_generation")
-            }
+        gone: list[str] = []
+        if usage.get("files_deleted"):
+            # This walk may have deleted blobs another pass was waiting to.
+            with self._disk_usage_lock:
+                waiting = list(self._pending_free)
+            gone = [digest for digest in waiting if not self._blob_path(digest).exists()]
+        with self._base_lock:
+            self._pop_pending(gone)
+            manifest_bytes = self._current_bytes()
+            tracked = self._untracked_bytes_estimate()
+            with self._disk_usage_lock:
+                if self._store_epoch != epoch:
+                    # archive() moved the walked store away.
+                    usage["disk_usage_stale"] = True
+                    return usage
+                # Another server's rows show in the manifest alone.
+                added = max(
+                    self._added_bytes_total - added, manifest_bytes - manifest_before
+                )
+                removed = self._removed_bytes_total - removed
+                torn = self._store_generation != generation or added > 0 or removed > 0
+                usage["manifest_physical_bytes_at_scan"] = manifest_bytes
+                usage["disk_usage_generation"] = int(generation)
+                usage["disk_usage_stale"] = bool(torn)
+                # What no row books, as walked. A file added or removed during
+                # the walk may or may not be in it, so the truth lies between
+                # ``removed`` below and ``added`` above. The running estimate
+                # knows about those files: it stands where it fits in, and
+                # with no change in between the census alone decides. A first
+                # census has no estimate; what was added then explains a sum
+                # below the manifest, and is lifted out of it.
+                walked = (
+                    int(usage["managed_file_bytes"])
+                    - int(usage["database_file_bytes"])
+                    - manifest_bytes
+                )
+                if self._disk_usage_cache is None:
+                    unbooked = max(walked, min(0, walked + added))
+                else:
+                    found_gone = self._found_gone_bytes_total - found_gone
+                    tracked -= int(usage.get("file_bytes_deleted", 0) or 0) - found_gone
+                    unbooked = min(max(tracked, walked - removed), walked + added)
+                self._unbooked_change_bytes = unbooked - walked
+                # Blobs another pass is about to delete are in the pending
+                # ledger; as orphans they would be credited a second time.
+                for key, amount in (
+                    ("orphan_file_bytes", self._pending_free_bytes),
+                    ("orphan_disk_bytes", self._pending_free_bytes),
+                    ("orphan_file_count", len(self._pending_free)),
+                ):
+                    usage[key] = max(0, int(usage[key]) - amount)
+                self._disk_usage_cache = {
+                    key: value
+                    for key, value in usage.items()
+                    if key in self._SNAPSHOT_KEYS
+                    or key in ("manifest_physical_bytes_at_scan", "disk_usage_generation")
+                }
         return dict(usage)
 
     @staticmethod
@@ -3833,6 +4235,7 @@ class SessionBankColdTier:
             usage["orphan_disk_bytes"] = 0
             usage["orphan_file_count"] = 0
             usage["files_deleted"] = int(report.files_deleted)
+            usage["file_bytes_deleted"] = int(report.file_bytes_deleted)
             usage["dirs_deleted"] = int(report.dirs_deleted)
             usage["disk_bytes_deleted"] = int(report.disk_bytes_deleted)
             usage["elapsed_s"] = float(report.elapsed_s)
@@ -3891,6 +4294,10 @@ class SessionBankColdTier:
                     0,
                     COLD_TIER_FORMAT_VERSION,
                 ),
+            )
+        with self._disk_usage_lock:
+            self._added_bytes_total += int(
+                metadata.get("physical_nbytes") or metadata["nbytes"]
             )
 
     def _touch_entry(self, entry_id: str) -> None:

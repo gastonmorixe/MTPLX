@@ -237,16 +237,21 @@ write finds the store over its cap. `/health` reports the store under
 `orphan_cleanup_runs`, `startup_reconcile`). `live_file_bytes` is what the
 live entries hold. `shared_live_file_bytes` is the part of it that was written
 by an entry since removed: other entries still use it, so it is not garbage.
-Both come from the last walk of the store.
 
-**Known limit.** When an evicted entry shares blobs with a live one, the size
-count can be too low until the next walk of the store, because the shared
-blobs stay on disk. The store can be over its cap for that time.
+The size count follows each eviction and each delete, also for shared blobs,
+with no walk of the store.
+
+While the `payload.json` of an entry cannot be read, no blob is deleted, because
+any of them can belong to that entry. If the file is missing or damaged, the
+next eviction for the size limit removes that entry first. If it only fails to
+open, for example because of its permissions, the store can grow over its limit
+until the file can be read. The log names the entry.
 
 **One writer per store.** Give each server its own `--ssd-session-cache-dir`.
 Two servers can open the same directory, but neither sees the other's writes
-in flight: one can delete a blob that the other has just reused, and that
-entry then fails to restore.
+in flight. If one deletes a blob that the other is about to reuse, that save is
+dropped and counted in `write_failures`. Entries that are already saved keep
+their blobs. This needs a version with this check in both servers.
 
 To inspect or clean a store by hand, with or without a daemon running:
 

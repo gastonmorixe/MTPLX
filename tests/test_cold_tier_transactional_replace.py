@@ -461,13 +461,18 @@ def test_blobs_shared_with_the_predecessor_are_kept_and_not_rewritten(
     the predecessor's blobs. Written beside the predecessor it writes only
     its new block; when the predecessor is later retired for the cap, the
     shared blobs stay and only the predecessor's own blobs go. The old spill
-    evicted the predecessor (and its blobs) first and rewrote every block."""
+    evicted the predecessor (and its blobs) first and rewrote every block.
+
+    The predecessor also has a half block of its own (0.25 units). With the
+    replacement (0.5 more) and the other conversation (2) the store holds
+    6.75 units; without that half block 6.5, which is all that retiring the
+    predecessor frees. The cap is between the two."""
 
     _disk(monkeypatch, free_units=1000)
     base = tmp_path / "bank"
-    tier = _tier(base, max_units=6)
+    tier = _tier(base, max_units=6.6)
     try:
-        pred = _entry(PRED_TOKENS, PRED_ROWS)
+        pred = _entry(PRED_TOKENS, PRED_ROWS + 128)
         assert _write(tier, pred, writer)
         pred_blobs = cold_tier._entry_blob_hashes_of(base / _row(tier, pred)["entry_dir"])
         repl = _entry(REPL_TOKENS, REPL_ROWS)

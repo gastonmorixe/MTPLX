@@ -40,8 +40,8 @@ import os
 import shutil
 import sqlite3
 import time
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -71,7 +71,9 @@ class ReconcileReport:
     run. Orphan figures are what the pass found reclaimable, at their
     pre-deletion sizes, so a dry run and the delete run that follows it
     report the same numbers. ``protected_skipped`` counts candidates kept
-    because a write in flight owned them.
+    because a write in flight owned them. ``unreadable_entries`` counts live
+    entries whose payload cannot be read: any blob might be theirs, so no blob
+    is garbage while there is one.
     """
 
     base_dir: str
@@ -97,6 +99,7 @@ class ReconcileReport:
     file_bytes_deleted: int = 0
     disk_bytes_deleted: int = 0
     protected_skipped: int = 0
+    unreadable_entries: int = 0
     elapsed_s: float = 0.0
     interrupted: bool = False
 
@@ -146,22 +149,48 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def entry_blob_hashes(entry_dir: Path) -> set[str]:
-    """The blob digests one entry's ``payload.json`` names (empty if unreadable)."""
-    payload_path = entry_dir / "payload.json"
-    if not payload_path.exists():
-        return set()
+@contextmanager
+def manifest_frozen(base_dir: Path) -> Iterator[None]:
+    """Hold the manifest's write lock: no process can commit a row meanwhile.
+
+    A delete reads the rows and unlinks what they do not name inside it, so a
+    row another process commits is either seen here, or lands after the unlink,
+    where its writer finds the blob missing. Reads go on.
+    """
+    if not (base_dir / MANIFEST_FILENAME).exists():
+        yield
+        return
+    conn = _connect(base_dir / MANIFEST_FILENAME)
     try:
-        payload = json.loads(payload_path.read_text(encoding="utf-8"))
+        conn.execute("BEGIN IMMEDIATE")
+        yield
+    finally:
+        conn.close()
+
+
+def read_entry_blob_hashes(entry_dir: Path) -> set[str]:
+    """The blob digests one entry's ``payload.json`` names.
+
+    Raises when it cannot tell: ``OSError`` when the file does not open,
+    ``ValueError`` when what it holds is not a payload. "Names no blobs" and
+    "cannot tell" must stay apart, because a blob nothing names is deleted.
+    """
+    text = (entry_dir / "payload.json").read_text(encoding="utf-8")
+    try:
+        named = {str(b["sha256"] or "") for b in json.loads(text)["tensor_blobs"].values()}
+    except (LookupError, TypeError, AttributeError) as exc:
+        raise ValueError(f"payload.json is not a payload: {exc!r}") from exc
+    if "" in named:
+        raise ValueError("payload.json names a blob without its digest")
+    return named
+
+
+def entry_blob_hashes(entry_dir: Path) -> set[str]:
+    """``read_entry_blob_hashes``, or empty when the payload is unreadable."""
+    try:
+        return read_entry_blob_hashes(entry_dir)
     except (OSError, ValueError):
         return set()
-    tensor_blobs = payload.get("tensor_blobs") or {}
-    hashes: set[str] = set()
-    if isinstance(tensor_blobs, dict):
-        for blob in tensor_blobs.values():
-            if isinstance(blob, dict) and blob.get("sha256"):
-                hashes.add(str(blob["sha256"]))
-    return hashes
 
 
 def manifest_entry_dirs(base_dir: Path) -> set[str]:
@@ -191,34 +220,46 @@ def manifest_blob_hashes_strict(
 ) -> tuple[set[str], str | None]:
     """``manifest_blob_hashes``, and the first live entry it cannot be sure of.
 
-    ``entry_blob_hashes`` reads "cannot tell" as "names none". Here a payload
-    that is unreadable or not valid ends the scan with its entry directory,
-    unless that entry left the manifest since it was listed.
+    A payload that is unreadable or not valid ends the scan with its entry
+    directory, unless that entry left the manifest since it was listed.
     """
     hashes: set[str] = set()
     for rel in manifest_entry_dirs(base_dir):
         on_yield()
         try:
-            text = (base_dir / rel / "payload.json").read_text(encoding="utf-8")
-            blobs = json.loads(text)["tensor_blobs"]
-            named = {str(blob["sha256"] or "") for blob in blobs.values()}
-            valid = "" not in named
-        except (OSError, ValueError, LookupError, TypeError, AttributeError):
-            valid = False
-        if valid:
-            hashes |= named
-        elif rel in manifest_entry_dirs(base_dir):
-            return hashes, rel
+            hashes |= read_entry_blob_hashes(base_dir / rel)
+        except (OSError, ValueError):
+            if rel in manifest_entry_dirs(base_dir):
+                return hashes, rel
     return hashes, None
 
 
-def manifest_sets(base_dir: Path) -> tuple[set[str], set[str]]:
-    """``(entry_dirs, blob_hashes)`` in one manifest read."""
+def manifest_sets(base_dir: Path) -> tuple[set[str], set[str], set[str]]:
+    """``(entry_dirs, blob_hashes, unreadable_dirs)`` of the live entries."""
     entry_dirs = manifest_entry_dirs(base_dir)
     hashes: set[str] = set()
+    unreadable: set[str] = set()
     for rel in entry_dirs:
-        hashes.update(entry_blob_hashes(base_dir / rel))
-    return entry_dirs, hashes
+        try:
+            hashes |= read_entry_blob_hashes(base_dir / rel)
+        except (OSError, ValueError):
+            unreadable.add(rel)
+    if unreadable:
+        # Not one that was only retired since the manifest was read.
+        unreadable &= manifest_entry_dirs(base_dir)
+    return entry_dirs, hashes, unreadable
+
+
+def manifest_state(base_dir: Path) -> set[tuple[str, int, int]]:
+    """What changes when any process adds, removes or rewrites an entry."""
+    state = set()
+    for rel in manifest_entry_dirs(base_dir):
+        try:
+            stat = (base_dir / rel / "payload.json").stat()
+            state.add((rel, int(stat.st_ino), int(stat.st_mtime_ns)))
+        except OSError:
+            state.add((rel, 0, 0))
+    return state
 
 
 def allocated_bytes(stat: os.stat_result) -> int:
@@ -282,6 +323,7 @@ class _Walk:
         self.now = now
         self.visited = 0
         self.generation_seen: int | None = None
+        self.state_seen: set[tuple[str, int, int]] = set()
         self.entry_dirs: set[str] = set()
         self.blob_hashes: set[str] = set()
 
@@ -306,14 +348,17 @@ class _Walk:
         # must look like a change, or its files look like garbage.
         if self.manifest_generation is not None:
             self.generation_seen = int(self.manifest_generation())
-        self.entry_dirs, self.blob_hashes = manifest_sets(self.base_dir)
+        self.state_seen = manifest_state(self.base_dir)
+        self.entry_dirs, self.blob_hashes, unreadable = manifest_sets(self.base_dir)
         self.report.entries = len(self.entry_dirs)
+        self.report.unreadable_entries = len(unreadable)
 
     def refresh_manifest_if_changed(self) -> None:
-        if self.manifest_generation is None:
-            return
-        generation = int(self.manifest_generation())
-        if generation != self.generation_seen:
+        # The generation knows this process only; the manifest shows the others'.
+        if (
+            self.manifest_generation is not None
+            and int(self.manifest_generation()) != self.generation_seen
+        ) or manifest_state(self.base_dir) != self.state_seen:
             self.read_manifest()
 
     # -- accounting -----------------------------------------------------------
@@ -384,30 +429,54 @@ class _Walk:
             return
         if self.report.dry_run:
             for cand in candidates:
-                self.note_orphan(cand)
+                if cand.kind == "blob" and self.report.unreadable_entries:
+                    self.report.protected_skipped += 1
+                else:
+                    self.note_orphan(cand)
                 self.keep_candidate(cand)
             return
-        with self.lock:
-            self.refresh_manifest_if_changed()
-            protected_dirs: set[str] = set()
-            protected_hashes: set[str] = set()
-            if self.protected is not None:
-                protected_dirs, protected_hashes = self.protected()
+        # Any payload read that a change calls for happens here, not while
+        # restores and other processes wait for the locks.
+        self.refresh_manifest_if_changed()
+        # Archived trees and temp files are nobody's, so they need no freeze.
+        shared = any(cand.kind in ("entry_dir", "blob") for cand in candidates)
+        try:
+            with self.lock, manifest_frozen(self.base_dir) if shared else nullcontext():
+                self.settle_locked(candidates)
+        except sqlite3.Error:
+            # Raised before the first delete: another process has the
+            # manifest. The next pass sees these files again.
             for cand in candidates:
-                claimed = False
-                if cand.kind == "entry_dir":
-                    claimed = cand.key in self.entry_dirs or cand.key in protected_dirs
-                elif cand.kind == "blob":
-                    claimed = cand.key in self.blob_hashes or cand.key in protected_hashes
-                if claimed:
-                    self.report.protected_skipped += 1
-                    self.keep_candidate(cand)
-                    continue
-                self.note_orphan(cand)
-                self.remove(cand)
-            if stop_at is not None:
+                self.report.protected_skipped += 1
+                self.keep_candidate(cand)
+            return
+        if stop_at is not None:
+            with self.lock:
                 for parent in {cand.path.parent for cand in candidates}:
                     prune_empty_parents(parent, stop_at=stop_at)
+
+    def settle_locked(self, candidates: list[_Candidate]) -> None:
+        self.refresh_manifest_if_changed()
+        protected_dirs: set[str] = set()
+        protected_hashes: set[str] = set()
+        if self.protected is not None:
+            protected_dirs, protected_hashes = self.protected()
+        for cand in candidates:
+            claimed = False
+            if cand.kind == "entry_dir":
+                claimed = cand.key in self.entry_dirs or cand.key in protected_dirs
+            elif cand.kind == "blob":
+                claimed = (
+                    self.report.unreadable_entries > 0
+                    or cand.key in self.blob_hashes
+                    or cand.key in protected_hashes
+                )
+            if claimed:
+                self.report.protected_skipped += 1
+                self.keep_candidate(cand)
+                continue
+            self.note_orphan(cand)
+            self.remove(cand)
 
     def remove(self, cand: _Candidate) -> None:
         r = self.report

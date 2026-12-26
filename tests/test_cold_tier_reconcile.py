@@ -334,7 +334,7 @@ def test_an_entry_installed_while_the_pass_reads_the_manifest_stays(
     try:
         _seed(cold, "first", [_blob("first", 4096)])
         late = _blob("late", 4096)
-        read_hashes = reconcile_module.entry_blob_hashes
+        read_hashes = reconcile_module.read_entry_blob_hashes
         installed: list[str] = []
 
         def install_then_read(entry_dir):
@@ -342,7 +342,9 @@ def test_an_entry_installed_while_the_pass_reads_the_manifest_stays(
                 installed.append(_seed(cold, "late", [late]))
             return read_hashes(entry_dir)
 
-        monkeypatch.setattr(reconcile_module, "entry_blob_hashes", install_then_read)
+        monkeypatch.setattr(
+            reconcile_module, "read_entry_blob_hashes", install_then_read
+        )
         assert cold._run_orphan_cleanup() is not None
 
         entry_id = installed[0]
