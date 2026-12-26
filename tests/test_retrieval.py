@@ -1738,3 +1738,43 @@ def test_rerank_supports_nested_language_model_wrapper(monkeypatch):
             assert scores[1] == pytest.approx(1.0 / (1.0 + math.exp(-6)), rel=1e-4)
     finally:
         mx.set_default_device(prev)
+
+
+@pytest.mark.parametrize("call", ["embed", "rerank"])
+def test_retrieval_holds_mlx_s_buffer_limit_beside_a_decode(monkeypatch, call):
+    """With the opt-in buffer rule on, a decode must not lift the limit under it."""
+
+    from mtplx.attention_context import attention_phase
+    from mtplx.engine import buffer_limits
+
+    limit = {"mb": 50}
+
+    def fake_set(mb):
+        limit["mb"] = mb
+        return True
+
+    monkeypatch.setattr(buffer_limits, "_set", fake_set)
+    for key, value in {"on": True, "mlx_mb": 50, "lifted": False, "prefill_depth": 0}.items():
+        monkeypatch.setitem(buffer_limits._STATE, key, value)
+    seen = []
+    registry = _StubRegistry()
+    inner = getattr(registry, call)
+
+    def spy(*args, **kwargs):
+        with attention_phase("decode_verify"):  # the next round of a decode
+            seen.append(limit["mb"])
+        return inner(*args, **kwargs)
+
+    monkeypatch.setattr(registry, call, spy)
+    with attention_phase("decode_verify"):
+        assert limit["mb"] == buffer_limits.LIFTED_MB
+    if call == "embed":
+        response = _client(registry).post("/v1/embeddings", json={"input": "a"})
+    else:
+        response = _client(registry).post(
+            "/v1/rerank", json={"query": "q", "documents": ["d"]}
+        )
+    assert response.status_code == 200
+    assert seen == [50]
+    with attention_phase("decode_verify"):
+        assert limit["mb"] == buffer_limits.LIFTED_MB

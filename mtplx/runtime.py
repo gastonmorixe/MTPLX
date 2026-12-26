@@ -650,6 +650,11 @@ def load(
 
     install_switch_linear_guard()
     install_switch_glu_rows()
+    # The buffer rule belongs to the model before this one. A qwen4_moe load
+    # turns it on again below, any other model runs with MLX's own limit.
+    from .engine import buffer_limits as _buffer_limits
+
+    _buffer_limits.disable()
     engine_blocker = engine_version_blocker(_load_runtime_metadata(path))
     if engine_blocker:
         raise ModelCompatibilityError(engine_blocker)
@@ -1157,8 +1162,6 @@ def load(
         if is_qwen4_moe_config(config):
             # Opt-in: MLX's command-buffer size rule in prefill only
             # (mtplx/engine/buffer_limits.py). Limits set by the operator win.
-            from .engine import buffer_limits as _buffer_limits
-
             buffer_rule = _buffer_limits.enable("qwen4_moe")
             if buffer_rule["reason"] != "off":
                 runtime.qwen4_buffer_rule_report = buffer_rule

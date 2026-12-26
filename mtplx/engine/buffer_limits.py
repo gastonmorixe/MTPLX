@@ -29,7 +29,8 @@ writes).  With that, a runtime that asks for it gets:
 
 When a generation ends, MLX's own limit comes back (``restores_mlx_limit``), so
 work with no phase never inherits the lifted one.  Work on another thread that
-needs MLX's limit, such as the vision tower, holds it with ``with_mlx_limit``.
+needs MLX's limit (the vision tower, embeddings, rerank) holds it with
+``with_mlx_limit``.
 
 It is an experiment and off by default.  ``MTPLX_DECODE_BUFFER_RULE=dynamic``
 turns it on.  Nothing changes when the variable has another value, when the

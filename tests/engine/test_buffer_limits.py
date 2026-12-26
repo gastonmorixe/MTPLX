@@ -216,6 +216,16 @@ def test_no_other_model_opts_in(limits, monkeypatch, tmp_path, model_type):
     assert buffer_limits.report()["reason"] == "not_asked"
 
 
+def test_another_model_in_the_same_process_gets_mlx_s_limit(limits, monkeypatch, tmp_path):
+    _load(monkeypatch, tmp_path, json.loads(CONFIG.read_text()))
+    with attention_phase("decode_verify"):
+        assert limits.mb == LIFTED
+    _load(monkeypatch, tmp_path, {"model_type": "llama"})
+    assert limits.mb == 50
+    with attention_phase("decode_verify"):
+        assert limits.mb == 50
+
+
 # --------------------------------------- the end of a generation, and images
 
 

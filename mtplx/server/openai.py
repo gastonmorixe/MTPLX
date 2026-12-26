@@ -42889,7 +42889,7 @@ def create_app(state: ServerState) -> FastAPI:
             )
         try:
             vectors, spec, prompt_tokens = await asyncio.to_thread(
-                retrieval.embed,
+                _with_mlx_limit(retrieval.embed),
                 texts,
                 model=request.model,
                 instruction=request.instruction,
@@ -42957,7 +42957,7 @@ def create_app(state: ServerState) -> FastAPI:
         documents = _as_text_list(request.documents, field="documents")
         try:
             scores, spec, prompt_tokens = await asyncio.to_thread(
-                retrieval.rerank,
+                _with_mlx_limit(retrieval.rerank),
                 str(request.query),
                 documents,
                 model=request.model,
