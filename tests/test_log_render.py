@@ -30,8 +30,8 @@ GEN_OK = {
     "seed": 1734624127,
     "attempts": 1,
     "blank_retries": 0,
-    "text_preview": "<tool_call>\n<function=Bash>\n<parameter=command>\nrex session "
-    "rename search-latest-news 2>&1 | head -5\n</parameter>\n<param",
+    "text_preview": "<tool_call>\n<function=Bash>\n<parameter=command>\ngit log --on"
+    "eline --max-count=5 docs/ 2>&1 | head -5\n</parameter>\n<param",
 }
 
 GEN_CONSTRAINED = {
@@ -71,7 +71,7 @@ GEN_RETRY = {**GEN_OK, "attempts": 2, "blank_retries": 1, "text_preview": "Hello
 
 CACHE = {
     "event": "mtplx_ssd_session_cache_reconcile",
-    "dir": "/Users/tommy/.mtplx/session-bank",
+    "dir": "/Users/me/.mtplx/session-bank",
     "files_deleted": 0,
     "dirs_deleted": 0,
     "disk_bytes_deleted": 0,
@@ -291,7 +291,7 @@ def test_json_mode_is_byte_identical(monkeypatch, capsys):
 
 
 def test_session_cache_json_keeps_ascii_escape(monkeypatch, capsys):
-    payload = {**CACHE, "dir": "/Users/tömmy/cache"}
+    payload = {**CACHE, "dir": "/Users/jösé/cache"}
     out = _emit(monkeypatch, capsys, "json", payload, ensure_ascii=True)
     assert out == json.dumps(payload) + "\n"
     assert "\\u00f6" in out

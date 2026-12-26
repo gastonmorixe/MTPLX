@@ -378,13 +378,13 @@ Listening: 127.0.0.1:8000
 [qwen4-fixed-M4-verify] replay installed: aux=staged_sidecar inputs=host_ledger boundary=both donate=True kv_gather=stock positions=text
 
   ✓ 6630 → 93 tok  73.8 tok/s  1.53 s  stop
-    "<tool_call>⏎<function=Bash>⏎<parameter=command>⏎rex session rename search-latest-news 2>&1 | head -5⏎</parameter>…"
+    "<tool_call>⏎<function=Bash>⏎<parameter=command>⏎git log --oneline --max-count=5 docs/ 2>&1 | head -5⏎</parameter>…"
 
   · session cache 70 entries · 34.9 GB / 34.4 GB · 0 deleted · 16.9 s
 
   ✓ 6630 → 93 tok  73.8 tok/s  1.53 s  tool_calls
     grammar tool_call_strict qwen_xml · 93 masked steps · 0.4 ms · completed
-    "<tool_call>⏎<function=Bash>⏎<parameter=command>⏎rex session rename search-latest-news 2>&1 | head -5⏎</parameter>…"
+    "<tool_call>⏎<function=Bash>⏎<parameter=command>⏎git log --oneline --max-count=5 docs/ 2>&1 | head -5⏎</parameter>…"
     tool Bash, WebSearch · qwen3_coder · success · strict qwen_xml
 
   ↻ 812 → 211 tok  68.2 tok/s  3.10 s  stop  attempt 2, 1 blank retry
