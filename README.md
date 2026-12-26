@@ -1,11 +1,18 @@
-> **Community fork.** This repository is a community fork of [youssofal/MTPLX](https://github.com/youssofal/MTPLX). It adds support for Qwen4-35B-A3B (`qwen4_moe`).
+> **Community fork for Qwen4-35B-A3B.** This is a community fork of [youssofal/MTPLX](https://github.com/youssofal/MTPLX). Its purpose is to run Qwen4-35B-A3B (`qwen4_moe`) fast on M1 and M2 Macs. It was tested on one Mac only, an M1 Ultra with 64 GB.
 >
-> - Get the code: `git clone -b feat/qwen4-moe https://github.com/gastonmorixe/MTPLX.git` (this branch is the current version)
-> - Model pack: [gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16](https://huggingface.co/gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16)
-> - How to serve it: [docs/qwen4-35b-a3b-serving.md](docs/qwen4-35b-a3b-serving.md). What the fork changes: [FORK_CHANGES.md](FORK_CHANGES.md).
-> - Upstream pull request: [youssofal/MTPLX#744](https://github.com/youssofal/MTPLX/pull/744) (opened 2026-12-07). It has the same code without this fork's version number and start banner.
+> ```sh
+> git clone https://github.com/gastonmorixe/MTPLX.git
+> cd MTPLX
+> uv sync --extra server
+> uv run --no-sync mtplx serve --model gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16 \
+>   --download --profile sustained --depth 3 --no-stats-footer
+> ```
 >
-> Upstream MTPLX does not support this fork. The install lines below (brew, pip) are upstream's and cannot load the Qwen4-35B-A3B pack.
+> - Links: [model](https://huggingface.co/gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16) (a download of about 37 GB), [serving guide](docs/qwen4-35b-a3b-serving.md), [what this fork changes](FORK_CHANGES.md).
+> - Measured speed of this fork: 91 to 97 tok/s decode on the M1 Ultra, 2026-12-25 (6 runs, 3 server starts). Conditions: 12 coding prompts, 256 tokens each, temperature 0, thinking off, MTP depth 3. The server had [more settings](FORK_CHANGES.md#measured-speed) than the command above. Long contexts are slower.
+> - Upstream does not support this fork. Upstream MTPLX 3.0.0 and later has its own support for this model. The first version of this fork was offered upstream in [PR 744](https://github.com/youssofal/MTPLX/pull/744), which was closed without a merge. Report problems on the [Community tab of the model](https://huggingface.co/gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16/discussions), not to upstream.
+>
+> **The text below this box is from upstream.** Its speeds were measured by upstream on other Macs. They are not speeds of this fork. Its app, brew and `uv tool` install lines install upstream MTPLX, not this fork.
 
 <div align="center">
 

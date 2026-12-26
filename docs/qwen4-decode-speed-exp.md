@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B decode speed experiment
 
+> **Old document, 2026-12-09.** The three decode paths are now in the default branch `qwen4` and on by default on M1 and M2 Macs. For the current settings, see the [serving guide](qwen4-35b-a3b-serving.md).
+
 Branch `exp/qwen4-decode-speed`. It adds three experimental decode paths for `Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16` and one MLX setting. Each path is off by default. With no environment variables set, this branch runs the same code as `feat/qwen4-moe` at `c98ce25a`.
 
 This is an experiment. It is not a release. Only one Mac was tested: M1 Ultra, 64 GB, MLX 0.32.2.
