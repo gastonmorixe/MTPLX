@@ -1443,6 +1443,10 @@ class TensorOffsetQSACache:
                 for leaf in entry.state
             )
             mx.eval(*state)
+            # eval can return before Metal's completion handlers drop their
+            # references to the old bucket. Wait for them, or the next
+            # layer's copies are allocated while this bucket is still alive.
+            mx.synchronize()
             entry.state = state
         return entry
 
