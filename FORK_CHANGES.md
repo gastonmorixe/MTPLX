@@ -234,7 +234,8 @@ The test of 2026-12-25 used these settings:
   --no-stats-footer`. Each test request set temperature 0 and thinking off.
 
 The memory limit is for a Mac with 64 GB. The two MLX buffer settings use more
-memory: about 3.7 GiB more at the peak of a 135K-token prefill.
+memory: 4 to 7 GiB more at the peak of a 135K-token prefill. They are faster with
+thinking on and slower with thinking off, see the serving guide.
 
 ## Modified upstream files
 
