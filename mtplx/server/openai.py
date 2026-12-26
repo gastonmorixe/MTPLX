@@ -232,6 +232,7 @@ from mtplx.reasoning_codecs import (
 )
 from mtplx.server.dashboard_state import DashboardState, InFlightHandle
 from mtplx.server.flight_recorder import FlightRecorder, resolve_flight_recorder
+from mtplx.server import log_io as _log_io
 from mtplx.server import log_render as _log_render
 from mtplx.server.stream_rate import PhaseRateMeter, decode_phase_for_fields
 from mtplx import thermal_pressure as _thermal_pressure
@@ -2393,6 +2394,11 @@ def _emit_request_event(
     (mtplx/server/log_render.py); an event it does not know stays JSON.
     """
     if _log_render.pretty_enabled():
+        if _log_io.pretty_enabled() and payload.get("event") in {
+            "mtplx_openai_generation",
+            "mtplx_tool_calls",
+        }:
+            return
         text = _log_render.render_event(
             payload, color=_log_render.color_enabled()
         )
@@ -2402,6 +2408,186 @@ def _emit_request_event(
                 _safe_stdout_print(text)
             return
     _safe_stdout_print(json.dumps(payload, ensure_ascii=ensure_ascii))
+
+
+def _io_log_chat_request(
+    *,
+    raw_request: Request,
+    request: ChatCompletionRequest,
+    response_id: str,
+    session_id: str | None,
+    served_model: str,
+    prompt_tokens: int,
+    temperature: Any,
+    top_p: Any,
+    top_k: Any,
+    max_tokens: Any,
+    thinking_enabled: bool,
+    reasoning_effort: str | None,
+    tools: list[Any] | None,
+) -> None:
+    if not _log_io.log_io_enabled():
+        return
+    params: dict[str, Any] = {
+        "temp": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+        "max": max_tokens,
+        "thinking": (
+            f"on ({reasoning_effort})"
+            if thinking_enabled and reasoning_effort
+            else thinking_enabled
+        ),
+    }
+    if request.seed is not None:
+        params["seed"] = request.seed
+    if request.tool_choice is not None:
+        params["tool_choice"] = request.tool_choice
+    if request.response_format is not None:
+        params["format"] = request.response_format
+    if request.stop is not None:
+        params["stop"] = request.stop
+    _log_io.emit_request(
+        request_id=response_id,
+        http_meta=_log_io.extract_http_meta(raw_request),
+        session_id=session_id,
+        requested_model=request.model,
+        served_model=served_model,
+        stream=bool(request.stream),
+        prompt_tokens=prompt_tokens,
+        params=params,
+        tools=tools,
+        messages=list(request.messages),
+        user=request.user,
+        printer=_safe_stdout_print,
+    )
+
+
+def _io_log_response_from_generated(
+    *,
+    response_id: str,
+    generated: Mapping[str, Any] | None,
+    finish_reason: str | None = None,
+    reasoning: str | None = None,
+    content: str | None = None,
+    tool_calls: list[Any] | None = None,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    elapsed_s: float | None = None,
+    error: str | None = None,
+    status_code: int | None = None,
+    cancelled: bool = False,
+) -> None:
+    if not _log_io.log_io_enabled():
+        return
+    stats = (
+        dict(generated.get("stats") or {})
+        if isinstance(generated, Mapping)
+        else {}
+    )
+    resolved_prompt = (
+        generated.get("prompt_tokens")
+        if isinstance(generated, Mapping)
+        and generated.get("prompt_tokens") is not None
+        else prompt_tokens
+    )
+    resolved_completion = (
+        generated.get("completion_tokens")
+        if isinstance(generated, Mapping)
+        and generated.get("completion_tokens") is not None
+        else completion_tokens
+    )
+    cached = stats.get("cached_tokens")
+    if cached is None and isinstance(generated, Mapping):
+        cached = generated.get("cached_tokens")
+    tok_s = (
+        generated.get("tok_s")
+        if isinstance(generated, Mapping)
+        else None
+    )
+    resolved_elapsed = (
+        generated.get("elapsed_s")
+        if isinstance(generated, Mapping)
+        and generated.get("elapsed_s") is not None
+        else elapsed_s
+    )
+    ttft_s = stats.get("ttft_s")
+    if ttft_s is None and isinstance(generated, Mapping):
+        ttft_s = generated.get("ttft_s")
+    constrained = stats.get("tool_call_format") if stats.get("constrained") else None
+    _log_io.emit_response(
+        request_id=response_id,
+        finish_reason=finish_reason
+        or (
+            str(generated.get("finish_reason"))
+            if isinstance(generated, Mapping) and generated.get("finish_reason")
+            else None
+        ),
+        prompt_tokens=resolved_prompt,
+        completion_tokens=resolved_completion,
+        cached_tokens=int(cached) if cached is not None else None,
+        tok_s=tok_s,
+        ttft_s=ttft_s,
+        elapsed_s=resolved_elapsed,
+        lane=stats.get("scheduler_lane"),
+        parser_source=stats.get("tool_parser_source"),
+        parser_status=stats.get("tool_parse_status"),
+        constrained=constrained,
+        reasoning=reasoning,
+        content=content,
+        tool_calls=tool_calls,
+        error=error,
+        status_code=status_code,
+        cancelled=cancelled,
+        printer=_safe_stdout_print,
+    )
+
+
+def _io_log_completion_request(
+    *,
+    raw_request: Request,
+    request: CompletionRequest,
+    response_id: str,
+    served_model: str,
+    prompt_tokens: int,
+    temperature: Any,
+    top_p: Any,
+    top_k: Any,
+) -> None:
+    if not _log_io.log_io_enabled():
+        return
+    raw_prompt = request.prompt
+    if isinstance(raw_prompt, str):
+        prompt_text = raw_prompt
+    elif isinstance(raw_prompt, list):
+        if raw_prompt and isinstance(raw_prompt[0], str):
+            prompt_text = "\n".join(str(item) for item in raw_prompt)
+        else:
+            prompt_text = f"[{len(raw_prompt)} token ids]"
+    else:
+        prompt_text = ""
+    params: dict[str, Any] = {
+        "temp": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+        "max": request.max_tokens,
+    }
+    if request.seed is not None:
+        params["seed"] = request.seed
+    if request.stop is not None:
+        params["stop"] = request.stop
+    _log_io.emit_request(
+        request_id=response_id,
+        http_meta=_log_io.extract_http_meta(raw_request),
+        session_id=None,
+        requested_model=request.model,
+        served_model=served_model,
+        stream=bool(request.stream),
+        prompt_tokens=prompt_tokens,
+        params=params,
+        prompt_text=prompt_text,
+        printer=_safe_stdout_print,
+    )
 
 
 def _print_background_warmup_summary(summary: dict[str, Any]) -> None:
@@ -44130,6 +44316,22 @@ def create_app(state: ServerState) -> FastAPI:
         # admission will read it.
         _reject_memory_short_before_stream(state, len(prompt_ids))
         ttft_clock.mark("prologue")
+        if not bool(request_observability.get("warmup")):
+            _io_log_chat_request(
+                raw_request=raw_request,
+                request=request,
+                response_id=response_id,
+                session_id=session_id,
+                served_model=model,
+                prompt_tokens=len(prompt_ids),
+                temperature=sampler_temperature,
+                top_p=sampler_top_p,
+                top_k=sampler_top_k,
+                max_tokens=request_max_tokens,
+                thinking_enabled=thinking_enabled,
+                reasoning_effort=reasoning_effort,
+                tools=tool_specs if tools_active else request.tools,
+            )
         if request.stream:
 
             async def event_stream():
@@ -45686,6 +45888,8 @@ def create_app(state: ServerState) -> FastAPI:
                 streamed_decode_started_s: float | None = None
                 stream_progress = _DashboardDecodeProgress(state, response_id)
                 streamed_assistant_tool_calls: list[dict[str, Any]] | None = None
+                io_final_tool_calls: list[dict[str, Any]] | None = None
+                io_response_logged = False
                 streamed_tool_deltas_emitted = False
                 early_tool_cancel_used = False
                 pending_tool_cancel_started_s: float | None = None
@@ -46720,6 +46924,8 @@ def create_app(state: ServerState) -> FastAPI:
                                 generated.setdefault("stats", {})[
                                     "tool_calls_truncated_parallel_disabled"
                                 ] = True
+                            if assistant_tool_calls:
+                                io_final_tool_calls = assistant_tool_calls
                             if deferred_orphan_stream_remainders:
                                 deferred_remainders = list(
                                     deferred_orphan_stream_remainders
@@ -47542,6 +47748,24 @@ def create_app(state: ServerState) -> FastAPI:
                         # structured 507); the teardown above set the cancel
                         # event, but recording this as a cancellation hid
                         # every memory refusal from the request log (#415).
+                        if not io_response_logged:
+                            io_response_logged = True
+                            _io_log_response_from_generated(
+                                response_id=response_id,
+                                generated=None,
+                                finish_reason="error",
+                                reasoning="".join(history_reasoning_chunks) or None,
+                                content="".join(history_content_chunks) or None,
+                                tool_calls=io_final_tool_calls
+                                or streamed_assistant_tool_calls,
+                                prompt_tokens=len(prompt_ids),
+                                completion_tokens=streamed_progress_tokens,
+                                elapsed_s=time.perf_counter() - stream_started_s,
+                                error=str(stream_error_item),
+                                status_code=getattr(
+                                    stream_error_item, "status_code", None
+                                ),
+                            )
                         if not cancelled_metric_recorded:
                             _record_stream_error_metric(
                                 state,
@@ -47557,6 +47781,21 @@ def create_app(state: ServerState) -> FastAPI:
                             )
                             cancelled_metric_recorded = True
                     elif cancel_event.is_set() and generated is None:
+                        if not io_response_logged:
+                            io_response_logged = True
+                            _io_log_response_from_generated(
+                                response_id=response_id,
+                                generated=None,
+                                finish_reason=None,
+                                reasoning="".join(history_reasoning_chunks) or None,
+                                content="".join(history_content_chunks) or None,
+                                tool_calls=io_final_tool_calls
+                                or streamed_assistant_tool_calls,
+                                prompt_tokens=len(prompt_ids),
+                                completion_tokens=streamed_progress_tokens,
+                                elapsed_s=time.perf_counter() - stream_started_s,
+                                cancelled=True,
+                            )
                         state.dashboard.lifetime.record_cancellation()
                         if not cancelled_metric_recorded:
                             _record_stream_cancellation_metric(
@@ -47626,6 +47865,18 @@ def create_app(state: ServerState) -> FastAPI:
                     state, {"finish_reason": finish_reason}
                 )
                 request_spans.refresh(ttft_clock, generated["stats"])
+                if not io_response_logged and not bool(
+                    request_observability.get("warmup")
+                ):
+                    io_response_logged = True
+                    _io_log_response_from_generated(
+                        response_id=response_id,
+                        generated=generated,
+                        finish_reason=finish_reason,
+                        reasoning="".join(history_reasoning_chunks) or None,
+                        content="".join(history_content_chunks) or None,
+                        tool_calls=io_final_tool_calls or streamed_assistant_tool_calls,
+                    )
                 done = {
                     "id": response_id,
                     "object": "chat.completion.chunk",
@@ -47771,6 +48022,14 @@ def create_app(state: ServerState) -> FastAPI:
                 stop_message["tool_calls"] = stop_calls
             if stop_reasoning_text and not suppress_visible_reasoning:
                 stop_message["reasoning_content"] = stop_reasoning_text
+            if not bool(request_observability.get("warmup")):
+                _io_log_response_from_generated(
+                    response_id=response_id,
+                    generated=stop_generated,
+                    finish_reason="stop",
+                    reasoning=stop_message.get("reasoning_content"),
+                    content=stop_message.get("content"),
+                )
             return JSONResponse(
                 {
                     "id": response_id,
@@ -47806,6 +48065,15 @@ def create_app(state: ServerState) -> FastAPI:
                     ownership=mtp_batch_finalize_ownership,
                 ),
             )
+            if not bool(request_observability.get("warmup")):
+                _io_log_response_from_generated(
+                    response_id=response_id,
+                    generated=None,
+                    prompt_tokens=len(prompt_ids),
+                    completion_tokens=nonstream_completion_tokens,
+                    elapsed_s=time.perf_counter() - nonstream_started_s,
+                    cancelled=True,
+                )
             return JSONResponse(
                 status_code=499,
                 content=_openai_error_content(
@@ -48136,6 +48404,15 @@ def create_app(state: ServerState) -> FastAPI:
                 state.runtime.tokenizer,
                 _require_first_token_logprobs(generated),
             )
+        if not bool(request_observability.get("warmup")):
+            _io_log_response_from_generated(
+                response_id=response_id,
+                generated=generated,
+                finish_reason=finish_reason,
+                reasoning=message.get("reasoning_content"),
+                content=message.get("content"),
+                tool_calls=message.get("tool_calls"),
+            )
         return JSONResponse(
             {
                 "id": response_id,
@@ -48429,6 +48706,16 @@ def create_app(state: ServerState) -> FastAPI:
             )
 
         ttft_clock.mark("prologue")
+        _io_log_completion_request(
+            raw_request=raw_request,
+            request=request,
+            response_id=response_id,
+            served_model=model,
+            prompt_tokens=len(prompt_ids),
+            temperature=sampler_temperature,
+            top_p=sampler_top_p,
+            top_k=sampler_top_k,
+        )
         if request.stream:
             # Real incremental streaming: tokens flow through a queue from the
             # generation worker and are decoded as they arrive, mirroring the
@@ -48884,6 +49171,12 @@ def create_app(state: ServerState) -> FastAPI:
                 stats["finish_reason"] = finish_reason
                 # The first text can go out after the engine published.
                 request_spans.refresh(ttft_clock, stats)
+                _io_log_response_from_generated(
+                    response_id=response_id,
+                    generated=generated,
+                    finish_reason=finish_reason,
+                    content=str(generated.get("text") or ""),
+                )
                 final_payload = {
                     "id": response_id,
                     "object": "text_completion",
@@ -49072,6 +49365,12 @@ def create_app(state: ServerState) -> FastAPI:
                 state.runtime.tokenizer,
                 _require_first_token_logprobs(generated),
             )
+        _io_log_response_from_generated(
+            response_id=response_id,
+            generated=generated,
+            finish_reason=finish_reason,
+            content=display_text,
+        )
         return JSONResponse(
             {
                 "id": response_id,
@@ -50102,6 +50401,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--log-io",
+        nargs="?",
+        const="pretty",
+        default=None,
+        choices=("pretty", "verbose", "json", "off"),
+        help=(
+            "Print full incoming requests (source metadata, params, tools, "
+            "messages) and full responses (reasoning, answer, tool calls) to "
+            "stdout. Optional mode: pretty (default), verbose (also prints "
+            "full tool schemas and HTTP headers), json, or off. "
+            "Env: MTPLX_LOG_IO=1|pretty|verbose|json|off."
+        ),
+    )
+    parser.add_argument(
         "--request-log-jsonl",
         default=None,
         help=(
@@ -50534,6 +50847,8 @@ def _enforce_tool_call_strict_startup() -> None:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    if getattr(args, "log_io", None):
+        _log_io.enable_log_io(str(args.log_io))
     _enforce_tool_call_strict_startup()
     validate_server_security_args(args)
     set_stream_stall_deadline_s(getattr(args, "stream_stall_deadline_s", None))
@@ -50575,6 +50890,8 @@ def main(argv: list[str] | None = None) -> None:
         _startup_line("Chat UI: " + chat_url)
         _startup_line("OpenAI API Base URL: " + _startup_openai_base_url(args))
     _startup_line("Model: " + str(args.model_id))
+    if _log_io.log_io_enabled():
+        _startup_line("Request/response IO log: " + _log_io.log_io_mode())
     _startup_line(
         "Reasoning history: "
         + {
