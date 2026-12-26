@@ -583,6 +583,21 @@ def test_the_cleanup_gives_way_before_each_batch_of_deletes(tmp_path, monkeypatc
         cold.close()
 
 
+def test_the_time_of_a_pass_does_not_include_its_waits_for_requests(tmp_path):
+    base = _seed_store(tmp_path)
+    _plant_orphans(base)
+    waits = []
+
+    def wait() -> None:
+        waits.append(time.sleep(0.2))
+
+    started = time.perf_counter()
+    report = reconcile_module.reconcile_store(base, on_yield=wait, yield_every=1)
+    total = time.perf_counter() - started
+    assert waits
+    assert 0.0 <= report.elapsed_s <= total - 0.2 * len(waits)
+
+
 def test_a_blob_write_survives_a_folder_pruned_before_its_rename(tmp_path, monkeypatch):
     cold = _open(tmp_path)
     rename, failed = Path.rename, []

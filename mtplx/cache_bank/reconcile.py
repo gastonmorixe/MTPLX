@@ -100,6 +100,7 @@ class ReconcileReport:
     disk_bytes_deleted: int = 0
     protected_skipped: int = 0
     unreadable_entries: int = 0
+    #: The time of the pass itself, without its waits in ``on_yield``.
     elapsed_s: float = 0.0
     interrupted: bool = False
 
@@ -678,20 +679,32 @@ def reconcile_store(
     """
     base_dir = Path(base_dir).expanduser()
     started = time.perf_counter()
+    waited_s = 0.0
+
+    def timed_yield() -> None:
+        # The tier spaces its walks by elapsed_s: a wait for a request must
+        # not make the next one later.
+        nonlocal waited_s
+        yielded = time.perf_counter()
+        try:
+            on_yield()
+        finally:
+            waited_s += time.perf_counter() - yielded
+
     walk = _Walk(
         base_dir,
         dry_run=dry_run,
         lock=lock,
         protected=protected,
         manifest_generation=manifest_generation,
-        on_yield=on_yield,
+        on_yield=timed_yield if on_yield is not None else None,
         should_stop=should_stop,
         yield_every=yield_every,
         now=time.time(),
     )
     if base_dir.is_dir():
         walk.run()
-    walk.report.elapsed_s = time.perf_counter() - started
+    walk.report.elapsed_s = time.perf_counter() - started - waited_s
     return walk.report
 
 
